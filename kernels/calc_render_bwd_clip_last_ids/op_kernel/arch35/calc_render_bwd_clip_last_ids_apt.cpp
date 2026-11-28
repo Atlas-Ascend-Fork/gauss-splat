@@ -53,7 +53,7 @@ public:
     }
 
     // -----------------------------------------------------------------------
-    // Init — GM binding + UbBuffInit (184KB single buffer, 12 partitions)
+    // Init — GM binding + UbBuffInit (15 partitions, size derived from layout)
     // + typed event allocation (DESIGN-BRANCH-0.md §5.1)
     // -----------------------------------------------------------------------
     __aicore__ inline void Init(
@@ -101,7 +101,7 @@ public:
         }
         vGsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(vGs));        // output (cleared by ZeroVGs)
 
-        // —— UB layout: 184KB single buffer (= 248KB - 64KB DCache, HostTiling.md §4) ——
+        // —— UB layout: allocate the 15 live partitions in one buffer ——
         UbBuffInit();
 
         // —— Events: one per HardEvent type, allocated via the entry's TPipe (GetTPipePtr) ——
@@ -177,7 +177,7 @@ public:
         const int64_t b0 = vecIdx_ * nblk / vecNum_;
         const int64_t b1 = (vecIdx_ + 1) * nblk / vecNum_;
         if (b1 > b0) {
-            constexpr int64_t zeroTileFloats = KERNEL_GS_PER_BATCH * GS_ATTR_STRIDE;  // 4096 floats = 16KB
+            constexpr int64_t zeroTileFloats = KERNEL_GS_PER_BATCH * GS_ATTR_STRIDE;  // 8192 floats = 32KB
             Duplicate(gsAttrBatchUb_, (float)0.0f, zeroTileFloats);
             PipeBarrier<PIPE_ALL>();                     // V write visible to MTE3
             const int64_t firstElem = b0 * 8;
@@ -202,45 +202,36 @@ public:
 
 private:
     // -----------------------------------------------------------------------
-    // UbBuffInit — 184KB single buffer, 12 partitions per DESIGN-BRANCH-0 §4.
-    // Partition starts 32B-aligned (float offsets (off+7)&~7); scalarParams
-    // 8B-aligned ((off+1)&~1). Bound via GetTPipePtr() to the entry's TPipe
-    // instance (hard constraint ①, anti UB bus error 264).
+    // UbBuffInit — 15 live partitions, all starting on 32B boundaries.
+    // BwdUbLayout derives the allocation and partition offsets together.
+    // Bound via GetTPipePtr() to the entry's TPipe instance.
     // -----------------------------------------------------------------------
     __aicore__ inline void UbBuffInit()
     {
-        auto* tp = GetTPipePtr();
-        tp->InitBuffer(ubBuf_, 184 * 1024);             // fixed 184KB (= 248KB - 64KB DCache)
+        using Layout = BwdUbLayout;
+        auto *tp = GetTPipePtr();
+        tp->InitBuffer(ubBuf_, Layout::BUFFER_BYTES);
         LocalTensor<float> ub = ubBuf_.Get<float>();
 
-        int64_t off = 0;
-        tileCoordXUb_ = ub[off];   off += THREAD_NUM;   // 4KB: 1024 x fp32
-        tileCoordYUb_ = ub[off];   off += THREAD_NUM;   // 4KB
-        vColorDepthUb_ = ub[off]; off += 4 * THREAD_NUM; // 16KB: RGBD contiguous
-        lastCumsumUb_ = ub[off];  off += THREAD_NUM;    // 4KB
-        errorUb_ = ub[off];       off += THREAD_NUM;    // 4KB
-        cumsumBufUb_ = ub[off];   off += 4 * THREAD_NUM; // 16KB: RGBD contiguous
-        lastIdsUb_ = ub[off].ReinterpretCast<int32_t>(); off += LAST_IDS_UB_FLOATS;  // 4KB: int32 x 1024
-        off = (off + 1) & ~static_cast<int64_t>(1);     // 8B alignment for int64 slot array
-        scalarParamsUb_ = ub[off].ReinterpretCast<int64_t>(); off += 2 * SCALAR_PARAMS_COUNT;  // 40B: 5 x int64
-        off = (off + 7) & ~static_cast<int64_t>(7);     // 32B alignment
-        gsAttrBatchUb_ = ub[off]; off += KERNEL_GS_PER_BATCH * GS_ATTR_STRIDE;  // 16KB: 256 x 16 fp32
-        gsIdsBatchUb_ = ub[off].ReinterpretCast<int64_t>(); off += KERNEL_GS_PER_BATCH * 2;   // 2KB: 256 x int64
-        off = (off + 7) & ~static_cast<int64_t>(7);     // 32B alignment
-        tmpReduceUb_ = ub[off].ReinterpretCast<int32_t>(); off += LAST_IDS_UB_FLOATS;         // 4KB ReduceMax tmp
-        off = (off + 7) & ~static_cast<int64_t>(7);
-        maxLastIdsUb_ = ub[off].ReinterpretCast<int32_t>(); off += 8;          // 32B: 8 x int32 result
-        bgColorUb_ = ub[off]; off += 8;                                        // 32B: bg_color RGB（3 有效 + padding）
-        tFinalUb_ = ub[off]; off += THREAD_NUM;                                // 4KB: 前向 s_K 快照（T_K）
-        // total = 80,000B (20,000 floats) ≤ 184KB；bg_color 新增 32B 背景色 + 4KB T_K 快照
-        // [Task 36 F1/F2] gsIdsBatch partition was KERNEL_GS_PER_BATCH/4 floats (256B/32
-        // slots); the full-batch DataCopy/SetValue (<= 256 int64 = 2KB, DESIGN-BRANCH-0 §4
-        // table "gsIdsBatchUb | 2KB | 256 x int64") overflowed it by 1,792B into tmpReduce.
-        // Fixed to KERNEL_GS_PER_BATCH*2 floats (512 floats = 2KB = 256 int64 slots).
+        tileCoordXUb_ = ub[Layout::TILE_COORD_X];
+        tileCoordYUb_ = ub[Layout::TILE_COORD_Y];
+        vColorDepthUb_ = ub[Layout::VCOLOR_DEPTH];
+        lastCumsumUb_ = ub[Layout::LAST_CUMSUM];
+        errorUb_ = ub[Layout::ERROR];
+        cumsumBufUb_ = ub[Layout::CUMSUM];
+        lastIdsUb_ = ub[Layout::LAST_IDS].ReinterpretCast<int32_t>();
+        scalarParamsUb_ = ub[Layout::SCALAR_PARAMS].ReinterpretCast<int64_t>();
+        gsAttrBatchUb_ = ub[Layout::GS_ATTR_BATCH];
+        gsIdsBatchUb_ = ub[Layout::GS_IDS_BATCH].ReinterpretCast<int64_t>();
+        tmpReduceUb_ = ub[Layout::TMP_REDUCE].ReinterpretCast<int32_t>();
+        maxLastIdsUb_ = ub[Layout::MAX_LAST_IDS].ReinterpretCast<int32_t>();
+        bgColorUb_ = ub[Layout::BG_COLOR];
+        tFinalUb_ = ub[Layout::T_FINAL];
+        bwdAccUb_ = ub[Layout::ACCUMULATOR]; // K x 10 floats (20KiB at K=512)
     }
 
     // -----------------------------------------------------------------------
-    // CopyInPixelPlane — 7-way pixel-plane MTE2 copy-in for one tile
+    // CopyInPixelPlane — 9-way pixel-plane MTE2 copy-in for one tile
     // (DESIGN-BRANCH-0.md §5.2). In-bounds contract: REQUIREMENTS §5.9 sanctions
     // alignment overreads ONLY for gsAttr/gsIds batch loads — pixel-plane copies
     // must stay inside the tensor's 32B-aligned element bound (TTK OOM 插桩
@@ -363,13 +354,7 @@ private:
     // -----------------------------------------------------------------------
     __aicore__ inline void Process(int64_t tileIdx, int64_t tileBase)
     {
-        // —— 1. pixel-plane 7-way MTE2 load ——
-        CopyInPixelPlane(tileIdx);
-
-        // —— 2. suffix accumulation buffer zero (Vector Duplicate, 4 channels at once) ——
-        Duplicate(cumsumBufUb_, (float)0.0f, 4 * THREAD_NUM);
-
-        // —— 3. tile gaussian range from the tile-offset segment
+        // —— 1. tile gaussian range from the tile-offset segment
         //      (spec formula: currT[t] = offsets[VN+T+t] zero-filled past S;
         //       prevT[0] = 0, prevT[t] = currT[t-1]; REQUIREMENTS §5.3.3.
         //       Reads are guarded against the offsets tensor length S so a
@@ -384,19 +369,24 @@ private:
         prevOffset = MinI64(MaxI64(prevOffset, 0), gsIdsLen_);
         currOffset = MinI64(MaxI64(currOffset, 0), gsIdsLen_);
 
-        // —— 4. empty-tile guard: skip the gaussian loop entirely ——
+        // —— 2. empty-tile guard: a tile with no gaussian consumes no pixel
+        //      plane, so the guard sits BEFORE the copy -- no MTE2 load, no
+        //      cumsum zero-fill and no MTE2_V set/wait on this path. The
+        //      MTE2_V wait that used to pair CopyInPixelPlane's SetFlag here
+        //      is deleted with it (a wait without its set imbalanced the
+        //      MTE2->V event pipeline and empty-tile-heavy schedules stalled
+        //      event delivery: intermittent VECTOR_CORE_TIMEOUT under TTK
+        //      back-to-back launches). Every SetFlag<MTE2_V> is still paired
+        //      with exactly one WaitFlag, on the non-empty path below.
         if (currOffset <= prevOffset) {
-            // Pair the MTE2_V flag set by CopyInPixelPlane before skipping: an
-            // un-waited set_flag leaves the MTE2->V event pipeline imbalanced,
-            // and empty-tile-heavy schedules (many consecutive guard skips) can
-            // backpressure/stall the event delivery (observed as intermittent
-            // VECTOR_CORE_TIMEOUT hangs under TTK back-to-back launches; CANN
-            // guards this exact Set/Wait count difference for super-kernel
-            // chaining). Every SetFlag<MTE2_V> is now paired with a WaitFlag.
-            WaitFlag<HardEvent::MTE2_V>(evtMte2V_);
             PipeBarrier<PIPE_ALL>();
             return;
         }
+        // —— 3. pixel-plane 9-way MTE2 load (non-empty tiles only) ——
+        CopyInPixelPlane(tileIdx);
+
+        // —— 4. suffix accumulation buffer zero (Vector Duplicate, 4 channels at once) ——
+        Duplicate(cumsumBufUb_, (float)0.0f, 4 * THREAD_NUM);
 
         // —— 5. triple-skip (a): ReduceMax over lastIds to shrink the reverse start ——
         WaitFlag<HardEvent::MTE2_V>(evtMte2V_);          // pixel plane arrived
@@ -433,7 +423,7 @@ private:
             return;
         }
 
-        // —— 6. reverse batch loop (<= 256 gaussians per batch; R2 axis: batching only
+        // —— 6. reverse batch loop (<= 512 gaussians per batch; R2 axis: batching only
         //        changes the copy granularity, never the in-thread order) ——
         int64_t i = loopUpperBound;
         bool firstBatch = true;
@@ -445,7 +435,7 @@ private:
             CopyInBatch(batchStart, batchSize);
             WaitFlag<HardEvent::MTE2_S>(evtMte2S_);      // batch data ready (gsAttr tail Set consumed here)
 
-            // scalarParamsUb 5 x int64 (Scalar write -> VF read)
+            // scalarParamsUb 6 x int64 (Scalar write -> VF read)
             scalarParamsUb_.SetValue(SCALAR_PREV_OFFSET, prevOffset);
             scalarParamsUb_.SetValue(SCALAR_CURR_OFFSET, currOffset);
             scalarParamsUb_.SetValue(SCALAR_BATCH_SIZE, batchSize);
@@ -457,37 +447,37 @@ private:
 
             // 编译期双实例：关位（HasBg=false）不生成任何背景色指令，保证零退化。
             if (useBgColor_ != 0) {
-                asc_vf_call<BwdSimtCompute<THREAD_NUM, true>>(dim3{THREAD_NUM, 1, 1},
-                (__gm__ float*)gsGm_.GetPhyAddr(),
-                (__ubuf__ float*)tileCoordXUb_.GetPhyAddr(),
-                (__ubuf__ float*)tileCoordYUb_.GetPhyAddr(),
-                (__ubuf__ float*)gsAttrBatchUb_.GetPhyAddr(),
-                (__ubuf__ float*)vColorDepthUb_.GetPhyAddr(),
-                (__ubuf__ float*)lastCumsumUb_.GetPhyAddr(),
-                (__ubuf__ float*)errorUb_.GetPhyAddr(),
-                (__ubuf__ float*)cumsumBufUb_.GetPhyAddr(),
-                (__ubuf__ int32_t*)lastIdsUb_.GetPhyAddr(),
-                (__ubuf__ int64_t*)scalarParamsUb_.GetPhyAddr(),
-                (__ubuf__ int64_t*)gsIdsBatchUb_.GetPhyAddr(),
-                (__gm__ float*)vGsGm_.GetPhyAddr(),
-                (__ubuf__ float*)bgColorUb_.GetPhyAddr(),
-                (__ubuf__ float*)tFinalUb_.GetPhyAddr());
+                asc_vf_call<BwdSimtCompute<VF_THREADS, true>>(dim3{VF_THREADS, 1, 1},
+                                                           (__ubuf__ float *)tileCoordXUb_.GetPhyAddr(),
+                                                           (__ubuf__ float *)tileCoordYUb_.GetPhyAddr(),
+                                                           (__ubuf__ float *)gsAttrBatchUb_.GetPhyAddr(),
+                                                           (__ubuf__ float *)vColorDepthUb_.GetPhyAddr(),
+                                                           (__ubuf__ float *)lastCumsumUb_.GetPhyAddr(),
+                                                           (__ubuf__ float *)errorUb_.GetPhyAddr(),
+                                                           (__ubuf__ float *)cumsumBufUb_.GetPhyAddr(),
+                                                           (__ubuf__ int32_t *)lastIdsUb_.GetPhyAddr(),
+                                                           (__ubuf__ int64_t *)scalarParamsUb_.GetPhyAddr(),
+                                                           (__ubuf__ int64_t *)gsIdsBatchUb_.GetPhyAddr(),
+                                                           (__ubuf__ float *)bwdAccUb_.GetPhyAddr(),
+                                                           (__gm__ float *)vGsGm_.GetPhyAddr(),
+                                                           (__ubuf__ float *)bgColorUb_.GetPhyAddr(),
+                                                           (__ubuf__ float *)tFinalUb_.GetPhyAddr());
             } else {
-                asc_vf_call<BwdSimtCompute<THREAD_NUM, false>>(dim3{THREAD_NUM, 1, 1},
-                (__gm__ float*)gsGm_.GetPhyAddr(),
-                (__ubuf__ float*)tileCoordXUb_.GetPhyAddr(),
-                (__ubuf__ float*)tileCoordYUb_.GetPhyAddr(),
-                (__ubuf__ float*)gsAttrBatchUb_.GetPhyAddr(),
-                (__ubuf__ float*)vColorDepthUb_.GetPhyAddr(),
-                (__ubuf__ float*)lastCumsumUb_.GetPhyAddr(),
-                (__ubuf__ float*)errorUb_.GetPhyAddr(),
-                (__ubuf__ float*)cumsumBufUb_.GetPhyAddr(),
-                (__ubuf__ int32_t*)lastIdsUb_.GetPhyAddr(),
-                (__ubuf__ int64_t*)scalarParamsUb_.GetPhyAddr(),
-                (__ubuf__ int64_t*)gsIdsBatchUb_.GetPhyAddr(),
-                (__gm__ float*)vGsGm_.GetPhyAddr(),
-                (__ubuf__ float*)bgColorUb_.GetPhyAddr(),
-                (__ubuf__ float*)tFinalUb_.GetPhyAddr());
+                asc_vf_call<BwdSimtCompute<VF_THREADS, false>>(dim3{VF_THREADS, 1, 1},
+                                                            (__ubuf__ float *)tileCoordXUb_.GetPhyAddr(),
+                                                            (__ubuf__ float *)tileCoordYUb_.GetPhyAddr(),
+                                                            (__ubuf__ float *)gsAttrBatchUb_.GetPhyAddr(),
+                                                            (__ubuf__ float *)vColorDepthUb_.GetPhyAddr(),
+                                                            (__ubuf__ float *)lastCumsumUb_.GetPhyAddr(),
+                                                            (__ubuf__ float *)errorUb_.GetPhyAddr(),
+                                                            (__ubuf__ float *)cumsumBufUb_.GetPhyAddr(),
+                                                            (__ubuf__ int32_t *)lastIdsUb_.GetPhyAddr(),
+                                                            (__ubuf__ int64_t *)scalarParamsUb_.GetPhyAddr(),
+                                                            (__ubuf__ int64_t *)gsIdsBatchUb_.GetPhyAddr(),
+                                                            (__ubuf__ float *)bwdAccUb_.GetPhyAddr(),
+                                                            (__gm__ float *)vGsGm_.GetPhyAddr(),
+                                                            (__ubuf__ float *)bgColorUb_.GetPhyAddr(),
+                                                            (__ubuf__ float *)tFinalUb_.GetPhyAddr());
             }
             PipeBarrier<PIPE_ALL>();                     // batch isolation: VF writes -> next batch MTE2 reads
             i = batchStart - 1;
@@ -549,6 +539,7 @@ private:
     LocalTensor<int32_t> maxLastIdsUb_;
     LocalTensor<float> bgColorUb_;      // 32B 槽：背景色 RGB（bg_color 特性）
     LocalTensor<float> tFinalUb_;       // 4KB：前向 s_K 固化（T_K 来源；批循环会改写 lastCumsum）
+    LocalTensor<float> bwdAccUb_; // K*10 floats：每批跨 warp 原子累加器 [batchSlot][attribute]
     int32_t useBgColor_ = 0;            // 1 = 可选背景色存在
 };
 

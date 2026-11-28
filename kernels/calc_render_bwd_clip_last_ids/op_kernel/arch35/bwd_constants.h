@@ -20,9 +20,9 @@
 //   (bwd_simt_vf.h). Numerical thresholds are compile-time constants by design
 //   (Kernel.md §9.2: 禁止写入 TilingData / 以 tilingKey 切换).
 //
-//   Layout constants follow REQUIREMENTS §5.6.4 UB partition table (12
-//   partitions, single buffer ~74KB <= 184KB); scalarParams is 5 x int64
-//   (8B aligned); gsAttr rows are padded to a fixed 16-float (64B) stride.
+//   UB partition offsets and allocation size are derived below. All partition
+//   starts are 32B-aligned; scalarParams is 6 x int64, and gsAttr rows are
+//   padded to a fixed 16-float (64B) stride.
 // =============================================================================
 
 #pragma once
@@ -34,11 +34,12 @@ namespace NsCalcRenderBwdClipLastids {
 // ---------------------------------------------------------------------------
 // Thread / batch layout (REQUIREMENTS §5.6.3)
 // ---------------------------------------------------------------------------
-constexpr int THREAD_NUM = 1024;           // SIMT threads per VF call (1 thread = 1 pixel)
-constexpr int PIXEL_PER_THREAD = 1;
+constexpr int THREAD_NUM = 1024; // per-tile pixel capacity (calPixel_ = min(nPixel, 1024))
+constexpr int PIXEL_PER_THREAD = 2; // pixels owned by one SIMT thread (tid, tid + VF_THREADS)
+constexpr int VF_THREADS = THREAD_NUM / PIXEL_PER_THREAD; // SIMT VF launch width (512)
 constexpr int WARP_SIZE = 32;
-constexpr int NUM_WARPS = THREAD_NUM / WARP_SIZE;
-constexpr int KERNEL_GS_PER_BATCH = 256;   // gaussians per reverse batch (gsAttrBatch/gsIdsBatch capacity)
+constexpr int VF_WARPS = VF_THREADS / WARP_SIZE; // warps actually launched (16)
+constexpr int KERNEL_GS_PER_BATCH = 512;   // gaussians per reverse batch (gsAttrBatch/gsIdsBatch capacity)
 constexpr int MAX_TILE_SIZE = 32;          // calPixel = min(nPixel, MAX_TILE_SIZE^2)
 constexpr int MIN_DATACOPY_LEN = 16;       // gsAttr row copy length in floats (64B aligned)
 
@@ -66,8 +67,9 @@ constexpr int CUMSUM_G_OFFSET = 1024;
 constexpr int CUMSUM_B_OFFSET = 2048;
 constexpr int CUMSUM_D_OFFSET = 3072;
 
-// scalarParamsUb 5 x int64 slots (REQUIREMENTS §5.6.2: prevOffset/currOffset/
-// batchSize/batchStart/nGauss; prevOffset/currOffset/nGauss defensive, VJP unused)
+// scalarParamsUb 6 x int64 slots (REQUIREMENTS §5.6.2: prevOffset/currOffset/
+// batchSize/batchStart/nGauss, plus firstBatch for trans-mul initialization;
+// prevOffset/currOffset/nGauss defensive, VJP unused)
 constexpr int SCALAR_PREV_OFFSET = 0;
 constexpr int SCALAR_CURR_OFFSET = 1;
 constexpr int SCALAR_BATCH_SIZE = 2;
@@ -113,5 +115,38 @@ constexpr int LAST_IDS_UB_FLOATS = 1024;              // lastIdsUb capacity (int
 #ifndef GS_BWD_TRANS_MUL
 #define GS_BWD_TRANS_MUL 0
 #endif
+
+// ---------------------------------------------------------------------------
+// Per-batch UB-atomic accumulator: accUb[batchSlot][attribute]
+// ---------------------------------------------------------------------------
+constexpr int ACC_UBAT_FLOATS = KERNEL_GS_PER_BATCH * NUM_GS_ATTRIBUTES; // K*10 floats (K=512 -> 5,120 floats = 20KB)
+
+// Single-buffer layout in float-sized slots. The int32/int64 partitions use
+// the same arena through ReinterpretCast; each partition starts on 32B.
+constexpr int AlignUbOffset(int offset)
+{
+    return (offset + (32 / sizeof(float)) - 1) & ~((32 / sizeof(float)) - 1);
+}
+
+struct BwdUbLayout {
+    static constexpr int TILE_COORD_X = 0;
+    static constexpr int TILE_COORD_Y = AlignUbOffset(TILE_COORD_X + THREAD_NUM);
+    static constexpr int VCOLOR_DEPTH = AlignUbOffset(TILE_COORD_Y + THREAD_NUM);
+    static constexpr int LAST_CUMSUM = AlignUbOffset(VCOLOR_DEPTH + 4 * THREAD_NUM);
+    static constexpr int ERROR = AlignUbOffset(LAST_CUMSUM + THREAD_NUM);
+    static constexpr int CUMSUM = AlignUbOffset(ERROR + THREAD_NUM);
+    static constexpr int LAST_IDS = AlignUbOffset(CUMSUM + 4 * THREAD_NUM);
+    static constexpr int SCALAR_PARAMS = AlignUbOffset(LAST_IDS + LAST_IDS_UB_FLOATS);
+    static constexpr int GS_ATTR_BATCH =
+        AlignUbOffset(SCALAR_PARAMS + SCALAR_PARAMS_COUNT * sizeof(int64_t) / sizeof(float));
+    static constexpr int GS_IDS_BATCH = AlignUbOffset(GS_ATTR_BATCH + KERNEL_GS_PER_BATCH * GS_ATTR_STRIDE);
+    static constexpr int TMP_REDUCE =
+        AlignUbOffset(GS_IDS_BATCH + KERNEL_GS_PER_BATCH * sizeof(int64_t) / sizeof(float));
+    static constexpr int MAX_LAST_IDS = AlignUbOffset(TMP_REDUCE + LAST_IDS_UB_FLOATS);
+    static constexpr int BG_COLOR = AlignUbOffset(MAX_LAST_IDS + 8);
+    static constexpr int T_FINAL = AlignUbOffset(BG_COLOR + 8);
+    static constexpr int ACCUMULATOR = AlignUbOffset(T_FINAL + THREAD_NUM);
+    static constexpr int BUFFER_BYTES = AlignUbOffset(ACCUMULATOR + ACC_UBAT_FLOATS) * sizeof(float);
+};
 
 } // namespace NsCalcRenderBwdClipLastids

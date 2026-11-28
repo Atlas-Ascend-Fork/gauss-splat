@@ -8,8 +8,24 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-// Reverse rendering with the reference per-step Kahan state transition.
-// One thread owns one pixel; all warp reductions are reached uniformly.
+// Reverse rendering with Kahan log-state or optional multiplicative transmittance.
+// One thread owns two pixels (tid and tid + Threads): the per-pixel state
+// (Kahan sum/error, cumulative sums, vColor/vDepth, coordinates, lastIds, T_K
+// seed) is held in two independent states, visited by an unrolled loop. Each
+// pixel runs under its own per-lane predicate; the warp-wide asc_any
+// votes only form `contributed`, so the aggregation below stays warp-uniform
+// and the redundant per-pixel entry votes are gone.
+//
+// Cross-warp aggregation: the ten lane partials of a (tile, gaussian) are
+// merged by lanes 0..9 with the SIMT hardware UB atomic (asc_atomic_add on a
+// __ubuf__ float*) into a per-batch accumulator accUb[slot][attribute]
+// (KERNEL_GS_PER_BATCH * NUM_GS_ATTRIBUTES floats).  One block-wide barrier
+// after the bounded accumulator clear and one after the gaussian loop publish
+// it; the flush then issues exactly one ten-lane global atomic set per
+// (tile, gaussian) -- lane l adds attribute l for l < 10 -- and skips slots
+// whose ten values are all exactly zero. Per-lane
+// arithmetic is unchanged; only the pixel-to-thread mapping and the already
+// arbitrary cross-warp accumulation order change.
 #pragma once
 #include "kernel_operator.h"
 #include "simt_api/math_functions.h"
@@ -18,7 +34,6 @@
 #include "simt_api/device_atomic_functions.h"
 #include "bwd_constants.h"
 namespace NsCalcRenderBwdClipLastids {
-
 // Macro to call BwdSimtPixel with gsAttr row fields.
 #define BWD_PIX_CALL(S, PX, PY, VR, VG, VB, VD, ROW, BUF) \
     BwdSimtPixel<HasBg>(BUF, ROW, PX, PY, \
@@ -32,6 +47,9 @@ namespace NsCalcRenderBwdClipLastids {
 // under the 50-line codecheck limit. All gradient accumulators and
 // transmittance state for one pixel live here.
 struct PixelState {
+    int64_t lastRel;                  // lastIds relative to the current batch
+    float vr, vg, vb, vd;             // pixel color/depth gradient seeds
+    float px, py;                     // pixel coordinates
     float cumR, cumG, cumB, cumD;     // running cumsum of (alpha*trans*color)
     float vx, vy, vc0, vc1, vc2, vo;  // per-gaussian gradient outputs
     float r, g, b, d;                 // per-gaussian color/depth contribution
@@ -44,43 +62,12 @@ struct PixelState {
 #endif
 };
 
-__simt_callee__ __aicore__ inline void ScatterGradient(
-    __gm__ float* vGsGm, int flushGid, int laneId,
-    float accMeanX, float accMeanY, float accConic0, float accConic1,
-    float accConic2, float accOpac, float accColR, float accColG,
-    float accColB, float accColD)
-{
-    float rMeanX  = asc_reduce_add(accMeanX);
-    float rMeanY  = asc_reduce_add(accMeanY);
-    float rConic0 = asc_reduce_add(accConic0);
-    float rConic1 = asc_reduce_add(accConic1);
-    float rConic2 = asc_reduce_add(accConic2);
-    float rOpac   = asc_reduce_add(accOpac);
-    float rColR   = asc_reduce_add(accColR);
-    float rColG   = asc_reduce_add(accColG);
-    float rColB   = asc_reduce_add(accColB);
-    float rColD   = asc_reduce_add(accColD);
-    if (laneId == 0) {
-        uint64_t rowAddr = static_cast<uint64_t>(flushGid) * NUM_GS_ATTRIBUTES;
-        asc_atomic_add(vGsGm + rowAddr + ATTR_MEAN_X,  rMeanX);
-        asc_atomic_add(vGsGm + rowAddr + ATTR_MEAN_Y,  rMeanY);
-        asc_atomic_add(vGsGm + rowAddr + ATTR_CONIC_0, rConic0);
-        asc_atomic_add(vGsGm + rowAddr + ATTR_CONIC_1, rConic1);
-        asc_atomic_add(vGsGm + rowAddr + ATTR_CONIC_2, rConic2);
-        asc_atomic_add(vGsGm + rowAddr + ATTR_OPACITY, rOpac);
-        asc_atomic_add(vGsGm + rowAddr + ATTR_COLOR_R, rColR);
-        asc_atomic_add(vGsGm + rowAddr + ATTR_COLOR_G, rColG);
-        asc_atomic_add(vGsGm + rowAddr + ATTR_COLOR_B, rColB);
-        asc_atomic_add(vGsGm + rowAddr + ATTR_DEPTH,   rColD);
-    }
-}
-
 // Read per-pixel UB state into PixelState.
 template<bool HasBg>
 __simt_callee__ __aicore__ inline void InitPixelState(
     PixelState& s, int pix,
     __ubuf__ float* cumsumBufUb, __ubuf__ float* lastCumsumUb,
-    __ubuf__ float* errorUb, __ubuf__ float* tFinalUb)
+    __ubuf__ float* errorUb, __ubuf__ float* tFinalUb, bool firstBatch)
 {
     s = {};
     s.cumR = cumsumBufUb[CUMSUM_R_OFFSET+pix];
@@ -88,7 +75,9 @@ __simt_callee__ __aicore__ inline void InitPixelState(
     s.cumB = cumsumBufUb[CUMSUM_B_OFFSET+pix];
     s.cumD = cumsumBufUb[CUMSUM_D_OFFSET+pix];
 #if GS_BWD_TRANS_MUL
-    s.trans = lastCumsumUb[pix];
+    // Only the first batch reads the forward log-state; later batches
+    // resume the multiplicative state written by WriteBackPixel.
+    s.trans = firstBatch ? expf(lastCumsumUb[pix]) : lastCumsumUb[pix];
 #else
     s.sum = lastCumsumUb[pix]; s.err = errorUb[pix];
 #endif
@@ -167,43 +156,186 @@ __simt_callee__ __aicore__ inline void BwdSimtPixel(
 }
 
 
+// Merge one warp's ten lane-reduced partials of a (tile, gaussian) straight
+// into the per-batch UB accumulator cell.  The ten lane reductions are warp
+// broadcasts; instead of lane 0 issuing ten serialized UB atomics, lanes
+// 0..9 each issue one atomic for their own attribute (a branchless select
+// chain picks the lane's value), so the ten adds retire in parallel.  There is
+// no staging slot and no later fold: the cell of a slot is complete once every
+// warp has passed through here, which the pre-flush block barrier guarantees.
+__simt_callee__ __aicore__ inline void MergeWarpPartials(
+    __ubuf__ float *accUb, int slot, int laneId,
+    float vx, float vy, float vc0, float vc1, float vc2,
+    float vo, float r, float g, float b, float d)
+{
+    __ubuf__ float *cell = accUb + slot * NUM_GS_ATTRIBUTES;
+    const float rMeanX = asc_reduce_add(vx);
+    const float rMeanY = asc_reduce_add(vy);
+    const float rConic0 = asc_reduce_add(vc0);
+    const float rConic1 = asc_reduce_add(vc1);
+    const float rConic2 = asc_reduce_add(vc2);
+    const float rOpac = asc_reduce_add(vo);
+    const float rColR = asc_reduce_add(r);
+    const float rColG = asc_reduce_add(g);
+    const float rColB = asc_reduce_add(b);
+    const float rColD = asc_reduce_add(d);
+    if (laneId < NUM_GS_ATTRIBUTES) {
+        float acc = rMeanX;
+        acc = (laneId == ATTR_MEAN_Y) ? rMeanY : acc;
+        acc = (laneId == ATTR_CONIC_0) ? rConic0 : acc;
+        acc = (laneId == ATTR_CONIC_1) ? rConic1 : acc;
+        acc = (laneId == ATTR_CONIC_2) ? rConic2 : acc;
+        acc = (laneId == ATTR_OPACITY) ? rOpac : acc;
+        acc = (laneId == ATTR_COLOR_R) ? rColR : acc;
+        acc = (laneId == ATTR_COLOR_G) ? rColG : acc;
+        acc = (laneId == ATTR_COLOR_B) ? rColB : acc;
+        acc = (laneId == ATTR_DEPTH) ? rColD : acc;
+        asc_atomic_add(cell + laneId, acc);
+    }
+}
+
+
+// Combine the two pixels in their original order before the warp reduction.
+// Keep the first assignment separate to preserve signed-zero behavior.
+__simt_callee__ __aicore__ inline void AccumulatePixelGradient(
+    PixelState& partial, const PixelState& pixel, bool firstPixel)
+{
+    if (firstPixel) {
+        partial.vx = pixel.vx;
+        partial.vy = pixel.vy;
+        partial.vc0 = pixel.vc0;
+        partial.vc1 = pixel.vc1;
+        partial.vc2 = pixel.vc2;
+        partial.vo = pixel.vo;
+        partial.r = pixel.r;
+        partial.g = pixel.g;
+        partial.b = pixel.b;
+        partial.d = pixel.d;
+    } else {
+        partial.vx += pixel.vx;
+        partial.vy += pixel.vy;
+        partial.vc0 += pixel.vc0;
+        partial.vc1 += pixel.vc1;
+        partial.vc2 += pixel.vc2;
+        partial.vo += pixel.vo;
+        partial.r += pixel.r;
+        partial.g += pixel.g;
+        partial.b += pixel.b;
+        partial.d += pixel.d;
+    }
+}
+
+// All warp votes stay outside the per-lane validity branches.
+template<bool HasBg>
+__simt_callee__ __aicore__ inline bool ComputePixelGradients(
+    PixelState* pixels, int t, __ubuf__ float* gsAttrBatchUb, PixelState& partial)
+{
+    bool contributed = false;
+    const int row = t * GS_ATTR_STRIDE;
+#pragma unroll 2
+    for (int p = 0; p < PIXEL_PER_THREAD; ++p) {
+        auto& pixel = pixels[p];
+        pixel.valid = t <= pixel.lastRel;
+        if (pixel.valid) {
+            BWD_PIX_CALL(pixel, pixel.px, pixel.py, pixel.vr, pixel.vg, pixel.vb, pixel.vd, row, gsAttrBatchUb);
+            if (pixel.valid) {
+                AccumulatePixelGradient(partial, pixel, p == 0);
+            }
+        }
+        // The short-circuit condition is uniform across the warp.
+        contributed = contributed || asc_any(static_cast<int>(pixel.valid));
+    }
+    return contributed;
+}
+
+// Clear only the live batch slots, then publish them to all SIMT threads.
+template<int Threads>
+__simt_callee__ __aicore__ inline void ClearBatchAccumulator(
+    __ubuf__ float* accUb, int batchSize, int tid)
+{
+    for (int i = tid; i < batchSize * NUM_GS_ATTRIBUTES; i += Threads) {
+        accUb[i] = 0.0f;
+    }
+    asc_threadfence_block();
+    asc_syncthreads();
+}
+
+// Scatter the completed UB batch to GM. Each warp handles separate slots;
+// lanes 0..9 issue one atomic each, and entirely zero slots are skipped.
+__simt_callee__ __aicore__ inline void ScatterGradient(
+    __gm__ float* vGsGm, __ubuf__ float* accUb, __ubuf__ int64_t* gsIdsBatchUb,
+    int batchSize, int lane, int warp)
+{
+    for (int s = warp; s < batchSize; s += VF_WARPS) {
+        float val = 0.0f;
+        bool nonzero = false;
+        if (lane < NUM_GS_ATTRIBUTES) {
+            val = accUb[s * NUM_GS_ATTRIBUTES + lane];
+            nonzero = (val != 0.0f);
+        }
+        if (asc_any(static_cast<int>(nonzero))) {
+            if (lane < NUM_GS_ATTRIBUTES) {
+                uint64_t rowAddr =
+                    static_cast<uint64_t>(gsIdsBatchUb[batchSize - 1 - s]) * NUM_GS_ATTRIBUTES;
+                asc_atomic_add(vGsGm + rowAddr + lane, val);
+            }
+        }
+    }
+}
+
 // Specialize the launch bound as well as the launch dimension. UB channel
 // strides remain THREAD_NUM in both variants; they are not blockDim strides.
 // bg_color 特性：bgColorUb 为前向叠加过的同一份背景色 [3]，
 // HasBg=false 时整条背景色梯度路径不执行（输出与改动前逐位一致）。
-template<int Threads, bool HasBg>
+template <int Threads, bool HasBg>
 __simt_vf__ __aicore__ __launch_bounds__(Threads) inline void BwdSimtCompute(
-    __gm__ float* gsGm,
-    __ubuf__ float* tileCoordXUb, __ubuf__ float* tileCoordYUb,
-    __ubuf__ float* gsAttrBatchUb, __ubuf__ float* vColorDepthUb,
-    __ubuf__ float* lastCumsumUb, __ubuf__ float* errorUb,
-    __ubuf__ float* cumsumBufUb, __ubuf__ int32_t* lastIdsUb,
-    __ubuf__ int64_t* scalarParamsUb, __ubuf__ int64_t* gsIdsBatchUb,
-    __gm__ float* vGsGm,
-    __ubuf__ float* bgColorUb, __ubuf__ float* tFinalUb)
+    __ubuf__ float *tileCoordXUb, __ubuf__ float *tileCoordYUb,
+    __ubuf__ float *gsAttrBatchUb, __ubuf__ float *vColorDepthUb,
+    __ubuf__ float *lastCumsumUb, __ubuf__ float *errorUb,
+    __ubuf__ float *cumsumBufUb, __ubuf__ int32_t *lastIdsUb,
+    __ubuf__ int64_t *scalarParamsUb, __ubuf__ int64_t *gsIdsBatchUb,
+    __ubuf__ float *accUb,
+    __gm__ float *vGsGm,
+    __ubuf__ float *bgColorUb, __ubuf__ float *tFinalUb)
 {
-    (void)gsGm; const int tid = static_cast<int>(AscendC::Simt::GetThreadIdx());
-    const int lane = tid % WARP_SIZE, last = lastIdsUb[tid];
-    const int64_t batchStart = scalarParamsUb[SCALAR_BATCH_START]; const int batchSize = static_cast<int>(scalarParamsUb[SCALAR_BATCH_SIZE]);
-    PixelState s;
-    InitPixelState<HasBg>(s, tid, cumsumBufUb, lastCumsumUb, errorUb, tFinalUb);
-    const float vr=vColorDepthUb[VCOLOR_R_OFFSET+tid], vg=vColorDepthUb[VCOLOR_G_OFFSET+tid];
-    const float vb=vColorDepthUb[VCOLOR_B_OFFSET+tid], vd=vColorDepthUb[VCOLOR_VDEPTH_OFFSET+tid];
-    const float px=tileCoordXUb[tid], py=tileCoordYUb[tid];
-    if constexpr (HasBg) { s.vTbg = bgColorUb[0]*vr + bgColorUb[1]*vg + bgColorUb[2]*vb; }
-    for (int t = batchSize - 1; t >= 0; --t) {
-        s.valid = batchStart + t <= last;
-        if (!asc_any(static_cast<int>(s.valid))) { continue; }
-        const int row = t * GS_ATTR_STRIDE;
-        s.vx=0;s.vy=0;s.vc0=0;s.vc1=0;s.vc2=0;s.vo=0;s.r=0;s.g=0;s.b=0;s.d=0;
-        if (s.valid) { BWD_PIX_CALL(s, px, py, vr, vg, vb, vd, row, gsAttrBatchUb); }
-        if (!asc_any(static_cast<int>(s.valid))) { continue; }
-        ScatterGradient(vGsGm, static_cast<int>(gsIdsBatchUb[t]), lane,
-                        s.vx, s.vy, s.vc0, s.vc1, s.vc2, s.vo,
-                        s.r, s.g, s.b, s.d);
+    const int tid = static_cast<int>(AscendC::Simt::GetThreadIdx());
+    const int lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
+    const int64_t batchStart = scalarParamsUb[SCALAR_BATCH_START];
+    const int batchSize = static_cast<int>(scalarParamsUb[SCALAR_BATCH_SIZE]);
+    const bool firstBatch = scalarParamsUb[SCALAR_FIRST_BATCH] != 0;
+    PixelState pixels[PIXEL_PER_THREAD];
+#pragma unroll 2
+    for (int p = 0; p < PIXEL_PER_THREAD; ++p) {
+        const int pix = tid + p * Threads;
+        auto& pixel = pixels[p];
+        InitPixelState<HasBg>(pixel, pix, cumsumBufUb, lastCumsumUb, errorUb, tFinalUb, firstBatch);
+        pixel.lastRel = static_cast<int64_t>(lastIdsUb[pix]) - batchStart;
+        pixel.vr = vColorDepthUb[VCOLOR_R_OFFSET + pix];
+        pixel.vg = vColorDepthUb[VCOLOR_G_OFFSET + pix];
+        pixel.vb = vColorDepthUb[VCOLOR_B_OFFSET + pix];
+        pixel.vd = vColorDepthUb[VCOLOR_VDEPTH_OFFSET + pix];
+        pixel.px = tileCoordXUb[pix];
+        pixel.py = tileCoordYUb[pix];
+        if constexpr (HasBg) {
+            pixel.vTbg = bgColorUb[0] * pixel.vr + bgColorUb[1] * pixel.vg + bgColorUb[2] * pixel.vb;
+        }
     }
-    WriteBackPixel(s, tid, lastCumsumUb, errorUb, cumsumBufUb);
+    ClearBatchAccumulator<Threads>(accUb, batchSize, tid);
+    for (int t = batchSize - 1; t >= 0; --t) {
+        PixelState partial = {};
+        if (ComputePixelGradients<HasBg>(pixels, t, gsAttrBatchUb, partial)) {
+            MergeWarpPartials(accUb, batchSize - 1 - t, lane,
+                              partial.vx, partial.vy, partial.vc0, partial.vc1, partial.vc2,
+                              partial.vo, partial.r, partial.g, partial.b, partial.d);
+        }
+    }
     asc_threadfence_block();
-    asc_syncthreads();
+    asc_syncthreads(); // UB atomics complete before the GM scatter.
+    ScatterGradient(vGsGm, accUb, gsIdsBatchUb, batchSize, lane, warp);
+#pragma unroll 2
+    for (int p = 0; p < PIXEL_PER_THREAD; ++p) {
+        WriteBackPixel(pixels[p], tid + p * Threads, lastCumsumUb, errorUb, cumsumBufUb);
+    }
+    asc_threadfence_block();
 }
 } // namespace NsCalcRenderBwdClipLastids

@@ -69,9 +69,6 @@ class ADCStrategy(Strategy):
     def set_channel_first(self, is_channel_first: bool):
         self._is_channel_first = is_channel_first
 
-    def _get_n(self, t):
-        return t.shape[1] if (self._is_channel_first and t.dim() == 2 and t.shape[0] == 3) else t.shape[-1] if (self._is_channel_first and t.dim() == 3 and t.shape[1] == 3) else t.shape[0]
-
     def initialize_state(self, scene_scale: float = 1.0) -> Dict[str, Any]:
         state = {"grad2d": None, "count": None, "scene_scale": scene_scale,
                  "radii": None}  # (3) always track screen-space radii

@@ -162,6 +162,23 @@ public:
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 
+        this->Output("alphaMax")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND});
+
+        this->Output("gradAbs")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND});
+
+        // Densification-signal switch mask (default 0 = both off).
+        //   bit2: SF_ALPHA_MAX -> compute/write alphaMax
+        //   bit3: SF_GRAD_ABS  -> compute/write gradAbs
+        this->Attr("support_features").AttrType(REQUIRED).Int(0);
+
         // --- AICore Configuration for Ascend 950 (build plumbing) ---
         // opFile.value links the kernel implementation file
         // calc_render_bwd_clip_last_ids_apt.cpp (kernel entry name derives from it).

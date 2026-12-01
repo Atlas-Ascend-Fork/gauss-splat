@@ -1,4 +1,5 @@
 import torch
+from typing import NamedTuple
 from gauss_splat import gsplat_c as _C
 
 
@@ -17,6 +18,9 @@ class Features:
         except ImportError:
             self.color_exposure_enable = False
 
+class OutputConfig(NamedTuple):
+    alpha_max_enable: bool = False
+    grad_abs_enable: bool = False
 
 class RastCtx:
     def __init__(self):
@@ -73,11 +77,19 @@ class RastCtx:
             dL_dsigma = None
         )
 
-    def prealloc_if_need(self, B, C, N, device):
-        """Pre-allocate all filter/culling tensors used by the forward
-        (and required for the backward) of projection_three_dims_gaussian_fused."""
+    def prealloc_optional_output(self, B, C, N, device, output_config: OutputConfig):
+        if getattr(_C, "sf_render_method", "clip_gsids") == "clip_lastids":
+            if output_config.alpha_max_enable and (self.alpha_max is None or self.last_N != N):
+                self.alpha_max = torch.zeros((B, C, N), device=device, dtype=torch.float32)
+            if output_config.grad_abs_enable and (self.grad_abs is None or self.last_N != N):
+                self.grad_abs = torch.zeros((B, C, 2, N), device=device, dtype=torch.float32)
+
+    def prealloc_if_need(self, B, C, N, device, output_config: OutputConfig = OutputConfig()):
+        # Pre-allocate all filter/culling tensors used by the forward
+        # (and required for the backward) of projection_three_dims_gaussian_fused.
+        self.prealloc_optional_output(B, C, N, device, output_config)
         config = (B, C, N, device, self.features.proj_backward_culling,
-                  self.alpha_max is not None and self.grad_abs is not None)
+                  self.alpha_max is not None or self.grad_abs is not None)
         if getattr(self, "_allocation_config", None) != config:
             for outputs in (self.proj_forward_outputs, self.filter_outputs,
                             self.proj_backward_outputs):
@@ -175,7 +187,7 @@ class RastCtx:
             outputs["v_r"] = torch.zeros((B, C, 3, 3), device=device, dtype=torch.float32)
 
         ### more 3 dimension need to save alpha max and grad abs
-        v_color_dim = 6 if self.alpha_max is not None and self.grad_abs is not None else 3
+        v_color_dim = 6 if (self.alpha_max is not None or self.grad_abs is not None) else 3
         if outputs["v_colors"] is None or self.last_N != N:
             outputs["v_colors"] = torch.zeros((B, v_color_dim, N), device=device, dtype=torch.float32)
 

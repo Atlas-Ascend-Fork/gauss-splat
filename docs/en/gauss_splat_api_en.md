@@ -39,6 +39,8 @@ Renders 3D Gaussian point clouds to 2D images.
   - `opacities` (Tensor): Opacities (logits), shape (N,)
   - `sh` (Tensor): Combined spherical harmonic coefficients, shape (K, 3, N), where K is at least (active_sh_degree + 1)²
   - `bg_color` (Tensor/tuple/list, optional): background RGB for A5 `clip_lastids`, shape (3,); None disables it; passing it enables background blending; the Tensor may have `requires_grad`.
+  - `alpha_max_enable` (bool, optional): whether to preallocate and expose the per-Gaussian max `α·T` densification signal on A5 `clip_lastids`; default False. This switch is fixed at initialization time and cannot be changed at runtime.
+  - `grad_abs_enable` (bool, optional): whether to preallocate and expose the absolute-gradient densification signal on A5 `clip_lastids`; default False. This switch is fixed at initialization time and cannot be changed at runtime.
 - `camera_model` (str): Camera model, optional values: "pinhole", "ortho", "fisheye", default is "pinhole"
 
 **Return Values**:
@@ -66,6 +68,8 @@ render_colors, render_depth, info = rasterizer.rasterization(
     camera_model="pinhole"
 )
 ```
+
+> **Usage limitation for the `alpha_max_enable`/`grad_abs_enable` densification signals: multi-image overlap is not supported.** When these two signals are enabled, the current implementation only supports "one forward → one backward → next image". Do not forward multiple images on the same `Rasterizer` and then run a single/combined backward (including gradient accumulation, multi-loss merging, or checkpoint recompute that keep multiple autograd graphs alive). The `alpha_max`/`grad_abs` signal buffers in `RastCtx` are reused across graphs; retaining `info`/signal outputs also pins autograd nodes and memory. For multi-image accumulation, each graph needs its own `RastCtx`/signal buffers (not provided yet), or process images one by one with forward→backward completed before the next image. When these two signals are disabled, this limitation does not involve these two buffers.
 
 ---
 
@@ -142,6 +146,13 @@ This function processes one camera in one batch at a time. `N` is the number of 
 - `offsets` (Tensor): Offsets, shape(vectorCnt + (TileNum * 2))
 - `sorted_gs_ids` (Tensor): Sorted Gaussian point IDs, shape (totalGauss)
 - `bg_color` (Tensor, optional): background RGB, shape (3,), float32; None disables it (A5 `clip_lastids` only). Passing `bg_color` enables background blending. It must be on the same device as the inputs. If it has `requires_grad=True`, backward returns `dL/dbg = Σ T_K·v_color`; whether to optimize it is managed by the caller.
+- `rast_ctx` (RastCtx, optional): rasterization context, created automatically by default. On A5 `clip_lastids`, `alpha_max`/`grad_abs` are not returned by the function; they are written into `rast_ctx`:
+  - First tell it which signals you want with `prealloc_if_need(..., OutputConfig(alpha_max_enable=..., grad_abs_enable=...))`: pass `alpha_max_enable=True` for `alpha_max`, `grad_abs_enable=True` for `grad_abs`, and `False` to skip.
+  - Backward writes only the buffers you asked for; skipped ones stay `None` and are not computed.
+  - Before writing, `CalcRender.backward` clears the buffers for you.
+  - Prefer turning both on or both off. If only one is on, `info` only has that one, and projection's signal remap needs both, so it will not run.
+  - If you bypass `calc_render` and call the low-level aclnn operator directly, clear the buffers yourself and pass `support_features` yourself.
+  - Non-A5 or non-`clip_lastids` backends do not produce these signals.
 
 > On A5 `clip_lastids`, the forward pass requires `nPixel=1024` (third dim of `tile_coords`).
 
@@ -152,6 +163,12 @@ This function processes one camera in one batch at a time. `N` is the number of 
   - `depth` (Tensor): Rendered depth image, shape (1, tileNum, nPixel)
 - If `depths` is not provided:
   - `color` (Tensor): Rendered color image, shape (3, tileNum, nPixel)
+
+> The densification signals are not return values; they are written into the `rast_ctx` buffers: `alpha_max` is the maximum blending weight `max(α·T)` over covered pixels, and `grad_abs` is `(Σ|∂L/∂μ_x|, Σ|∂L/∂μ_y|)`, organized as `[B,C,N]`/`[B,C,2,N]` for strategies such as `DensifyLongAxisSplitStrategy`.
+>
+> The `support_features` mask of the low-level `aclnnCalcRenderBwdClipLastids` operator (`1 << 2`=alphaMax, `1 << 3`=gradAbs) is set automatically by the gauss_splat C++ wrapper (csrc) based on whether `alphaMax`/`gradAbs` are passed; `calc_render` callers do not pass the mask separately. Whether a signal is enabled is decided by `alpha_max_enable`/`grad_abs_enable` at initialization time and cannot be changed at runtime.
+>
+> **Multi-image limitation**: when the densification signals are enabled, `rast_ctx.alpha_max/grad_abs` are preallocated buffers reused across graphs. Do not forward multiple images and then run a combined backward on the same `RastCtx`; the later forward/backward overwrites the previous signals, causing `info` crosstalk and potentially a `modified by an inplace operation` version error. Process one image with forward→backward completed before the next, or give each graph its own `RastCtx`/signal buffers (not provided yet).
 
 **Example**:
 
@@ -169,6 +186,16 @@ render_colors_bg, render_depths_bg = gauss_splat.calc_render(
     pix_coords, lb_sched, sorted_gs_id,
     torch.tensor([0.2, 0.4, 0.6], device=means2d.device)
 )
+# Optional densification signals (A5 clip_lastids): pass a preallocated RastCtx
+from gauss_splat.ops.rast_ctx import RastCtx, OutputConfig
+rast_ctx = RastCtx()
+rast_ctx.prealloc_if_need(1, 1, means2d.shape[-1], means2d.device, OutputConfig(alpha_max_enable=True, grad_abs_enable=True))
+render_colors, render_depths = gauss_splat.calc_render(
+    means2d[b, c], conics[b, c, 0], conics[b, c, 1], conics[b, c, 2],
+    opacities[b, c], colors[b, c], depths[b, c].unsqueeze(0),
+    pix_coords, lb_sched, sorted_gs_id, None, rast_ctx
+)
+# after backward: rast_ctx.alpha_max -> (B,C,N), rast_ctx.grad_abs -> (B,C,2,N)
 ```
 
 ---

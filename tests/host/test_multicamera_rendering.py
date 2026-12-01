@@ -123,6 +123,10 @@ class MultiCameraDispatchTest(unittest.TestCase):
         self.assertEqual(colors.shape, (2, 64, 64, 3))
         self.assertEqual(depths.shape, (2, 64, 64, 1))
         self.assertEqual(info["means2d"].shape, (1, 2, 2, 5))
+        self.assertIn("alpha_max", info)
+        self.assertIn("grad_abs", info)
+        self.assertIsNone(info["alpha_max"])
+        self.assertIsNone(info["grad_abs"])
         self.assertTrue(colors.requires_grad)
         self.assertTrue(info["means2d"].requires_grad)
 

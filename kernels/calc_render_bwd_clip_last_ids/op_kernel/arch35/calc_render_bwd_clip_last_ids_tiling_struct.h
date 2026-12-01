@@ -25,8 +25,9 @@
 //    前 40 字节可靠区）；ubSize/blockDim/useTwoPass 随 SaveToBuffer 一并
 //    序列化但 kernel 不读取).
 //
-//   Single template / single branch: tilingKey 唯一 key=0
-//   (docs/calc_render_bwd_clip_last_ids/design/TilingKey.md), no ASCENDC_TPL args.
+//   Single kernel, tilingKey fixed at 0; support_features is carried as the
+//   last TilingData field (int32 bitmask) and parsed bit by bit in the kernel.
+//   no ASCENDC_TPL args.
 //
 // HOST/KERNEL DUAL DEFINITION (same name, same namespace, same serialized layout):
 //   - host (default): BEGIN_TILING_DATA_DEF 宏结构体 + REGISTER_TILING_DATA_CLASS
@@ -62,15 +63,20 @@ struct CalcRenderBwdClipLastidsTilingData {
     uint64_t ubSize;     // GetCoreMemSize(UB) 原始查询值（字节；仅记录备查，kernel 不消费）
     uint32_t blockDim;   // BlockDim = AIV 核数（空 Tensor 时 =1；仅记录，经 SetBlockDim 下发）
     uint32_t useTwoPass; // 预留（恒 0：单遍结构，无 two-pass 变体）
+    int32_t  support_features; // 逐位特性开关掩码（bit2=alphaMax，bit3=gradAbs）
 };
 #pragma pack(pop)
-// 序列化布局契约：8+8+8+8+8+8+4+4 = 56 字节（自然对齐无填充，与 host 侧一致）。
+// 序列化布局契约：8+8+8+8+8+8+4+4+4 = 60 字节（host 序列化长度）；
+// device POD 结构体按 8 字节对齐 sizeof 为 64（末尾 4 字节 padding，kernel 不读取）。
 // kernel 入口按偏移 0..4 × int64 裸解析 nPixel/tileNum/nGauss/offsetsLen/gsIdsLen ——
 // offsetsLen/gsIdsLen 放在前 40 字节（基线版 tiling 布局的既有可靠区）是有意的：
 // aclnn 运行时向 kernel 递交 tiling buffer 时，实测前 40 字节（旧布局全量）恒可靠，
 // 而越过旧布局末尾的追加字段偶发读到未初始化/陈旧内容（间歇 aivec err95 MTE 非法
 // GM 地址——追加字段被读成垃圾值后 gsIds 快路守卫失效所致，Task 30 实测）。
-static_assert(sizeof(CalcRenderBwdClipLastidsTilingData) == 56, "tiling struct layout drift vs host macro struct");
+// 注意：support_features 位于偏移 56，已在普通 aclnn 路径的上板用例中验证可读；
+// 若启用 Task 30 涉及的 OOM 插桩/dyn 路径，需要重新验证该字段。
+static_assert(sizeof(CalcRenderBwdClipLastidsTilingData) == 64,
+    "tiling struct layout drift: device POD has 4-byte tail padding, serialized host size is 60");
 } // namespace optiling
 
 #else // host compile
@@ -90,6 +96,7 @@ BEGIN_TILING_DATA_DEF(CalcRenderBwdClipLastidsTilingData)
     TILING_DATA_FIELD_DEF(uint64_t, ubSize);     // GetCoreMemSize(UB) 原始查询值（字节；仅记录备查，kernel 不消费）
     TILING_DATA_FIELD_DEF(uint32_t, blockDim);   // BlockDim = AIV 核数（空 Tensor 时 =1；仅记录，经 SetBlockDim 下发）
     TILING_DATA_FIELD_DEF(uint32_t, useTwoPass); // 预留（恒 0：单遍结构，无 two-pass 变体）
+    TILING_DATA_FIELD_DEF(int32_t,  support_features); // 逐位特性开关掩码（bit2=alphaMax，bit3=gradAbs）
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(CalcRenderBwdClipLastids, CalcRenderBwdClipLastidsTilingData)

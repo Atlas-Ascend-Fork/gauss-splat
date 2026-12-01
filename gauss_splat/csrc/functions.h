@@ -77,7 +77,9 @@ at::Tensor calc_render_bwd_clip_last_ids(
     const at::Tensor &lastCumsum, const at::Tensor &error,
     const at::Tensor &gs, const at::Tensor &tileCoords,
     const at::Tensor &offsets, const at::Tensor &gsIds, const at::Tensor &lastIds,
-    const c10::optional<at::Tensor> &bgColor);
+    const c10::optional<at::Tensor> &bgColor,
+    const c10::optional<at::Tensor> &alphaMax,
+    const c10::optional<at::Tensor> &gradAbs);
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 fused_ssim_forward(at::Tensor &img1, at::Tensor &img2, at::Tensor &weight, int window_size);

@@ -153,7 +153,7 @@ print(f"Rendered depth shape: {render_depths.shape}")  # (1, 1080, 1920, 1)
 | :--------------------------------------- | :----------------------------------------------------------------------------------------------- |
 | `spherical_harmonics`                  | Spherical harmonics computation, supports automatic backward propagation, converts direction vectors to view-dependent colors                                     |
 | `projection_three_dims_gaussian_fused` | Projection filtering fused operator, complete 3D-to-2D projection pipeline (covariance computation + projection transformation + Gaussian filtering), supports automatic backward propagation       |
-| `calc_render`                          | Gaussian splatting rendering computation, performs tile-based alpha blending and depth computation, automatically selecting the implementation based on the built backend (clip_last_ids / clip_gsids), supports automatic backward propagation |
+| `calc_render`                          | Gaussian splatting rendering computation, performs tile-based alpha blending and depth computation, automatically selecting the implementation based on the built backend (clip_last_ids / clip_gsids), supports automatic backward propagation; on A5 `clip_lastids`, `alpha_max` / `grad_abs` densification signals are available through `rast_ctx` |
 | `gaussian_sort`                        | Gaussian sphere depth sorting, performs tile-based depth sorting on Gaussian spheres for the rendering pipeline                                 |
 | `flash_gaussian_build_mask`            | Flash rendering mask construction, builds the masks and indices required for Flash Gaussian Splatting rendering                              |
 | `gaussian_filter`                      | Gaussian sphere filtering (low-level API), independent filtering operator, typically called automatically within `projection_three_dims_gaussian_fused` |
@@ -270,7 +270,7 @@ bash tests/kernels/run_kernel_tests.sh     # Run and print results
 
 > Notes:
 > - `build_kernel_tests.sh` links the package's `aclnn_*.h` into `${ASCEND_TOOLKIT_HOME}/include/aclnnop/`. If that directory is not writable the link fails with `aclnnop/...h: No such file or directory`; use a writable include directory or adjust the directory permissions.
-> - The render forward/backward operators are architecture-specific: A2/A3 uses `test_calc_render_fwd_double_clip_gsids` and `test_calc_render_bwd_var_clip_gsids`, while A5 uses `test_calc_render_fwd_clip_last_ids` and `test_calc_render_bwd_clip_last_ids`. The script automatically skips the cases that do not apply to the current build vendor (`customize`/`customize_arch35`).
+> - The render forward/backward operators are architecture-specific: A2/A3 uses `test_calc_render_fwd_double_clip_gsids` and `test_calc_render_bwd_var_clip_gsids`, while A5 uses `test_calc_render_fwd_clip_last_ids` and `test_calc_render_bwd_clip_last_ids`. The A5 backward `alpha_max`/`grad_abs` densification signals are covered by `tests/ops/test_calc_render_bwd_signals.py`. The script automatically skips the cases that do not apply to the current build vendor (`customize`/`customize_arch35`).
 
 ## More Information
 

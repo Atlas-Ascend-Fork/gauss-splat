@@ -68,6 +68,20 @@ During the reverse traversal this term is exactly distributed to each Gaussian v
 
 When $o \cdot w$ exceeds the upper bound 0.999 ($\alpha$ is clipped), the opacity, position, and conic gradients are treated as invalid (0), while the color/depth gradients are still accumulated as $\alpha T_{i-1} v$; when $\alpha$ falls below the validity threshold $\frac{1}{255}$, all gradients of that Gaussian sphere are treated as invalid (0). The results of all pixels are atomically accumulated by Gaussian sphere ID to obtain the final $v\_Gs$. The output $v\_Gs$ is cooperatively zeroed inside the operator, so the caller does not need to pre-zero it. When background is enabled, the background color added in the forward pass and the one used by the reverse correction must be the same value, otherwise a systematic gradient bias is introduced.
 
+
+In addition to $v\_Gs$, the backward pass emits two densification signals indexed by the original Gaussian id (consumed by pruning/growth directly):
+
+$$
+alphaMax_i = \max_{p}\left(\alpha_i(p)\,T_{i-1}(p)\right), \qquad
+gradAbs_{a,i} = \sum_{p}\left|\frac{\partial L}{\partial \mu_{i,a}}\right|,\ a\in\{x,y\}
+$$
+
+- `alphaMax`: shape $(N,)$ in a contiguous layout; $\alpha T_{i-1}$ is the per-pixel blending weight (the same `at` used by color accumulation).
+- `gradAbs`: shape $(2,N)$ in axis-major layout (address `gradAbs[axis*N + gid]`); the first row is the x component and the second row is the y component.
+- The caller must zero both before the backward pass; the operator only performs atomic max/add and never clears them.
+- The clipping rules are consistent with gradients: pixels with $\alpha<1/255$ contribute nothing; when $o\cdot w>0.999$, position/conic gradients and `gradAbs` are 0 while `alphaMax` still takes the clipped $\alpha T_{i-1}$.
+- The operator processes one view per call, so `alphaMax`/`gradAbs` are the per-view $(N,)$/$(2,N)$ tensors; for multi-view rendering the caller passes the corresponding $[B,C,\cdot]$ slice of a shared buffer per view.
+
 ## Function Prototype
 
 Each operator is divided into a two-stage interface. You must first call the "aclnnCalcRenderBwdClipLastidsGetWorkspaceSize" interface to obtain the required workspace size and the executor that contains the operator computation process, and then call the "aclnnCalcRenderBwdClipLastids" interface to execute the computation.
@@ -84,7 +98,10 @@ aclnnStatus aclnnCalcRenderBwdClipLastidsGetWorkspaceSize(
     const aclTensor *gsIds,
     const aclTensor *lastIds,
     const aclTensor *bgColorOptional,
+    int32_t          supportFeatures,
     const aclTensor *vGs,
+    const aclTensor *alphaMax,
+    const aclTensor *gradAbs,
     uint64_t        *workspaceSize,
     aclOpExecutor  **executor)
 ```
@@ -225,6 +242,26 @@ aclnnStatus aclnnCalcRenderBwdClipLastids(
       <td>Yes</td>
     </tr>
     <tr>
+      <td>alphaMax</td>
+      <td>Output</td>
+      <td>Densification pruning signal: maximum per-Gaussian blending weight $\alpha T_{i-1}$ over covered pixels.</td>
+      <td>An empty tensor ({0}) is allowed when `support_features` bit2 is off; when on, the shape must be (nGauss,) with a contiguous layout, and the caller must zero it before the backward pass.</td>
+      <td>FLOAT</td>
+      <td>ND</td>
+      <td>(nGauss)</td>
+      <td>Yes</td>
+    </tr>
+    <tr>
+      <td>gradAbs</td>
+      <td>Output</td>
+      <td>Densification growth signal: accumulated absolute screen-space gradient $(\sum_p |v_x|, \sum_p |v_y|)$ over covered pixels.</td>
+      <td>An empty tensor ({0}) is allowed when `support_features` bit3 is off; when on, the shape must be (2, nGauss) in axis-major layout (address gradAbs[axis*nGauss + gid]), and the caller must zero it before the backward pass.</td>
+      <td>FLOAT</td>
+      <td>ND</td>
+      <td>(2, nGauss)</td>
+      <td>Yes</td>
+    </tr>
+    <tr>
       <td>workspaceSize</td>
       <td>Output</td>
       <td>Returns the workspace size that needs to be allocated on the device side.</td>
@@ -321,6 +358,9 @@ aclnnStatus aclnnCalcRenderBwdClipLastids(
 - vColor, vDepth, lastCumsum, error, and lastIds must share the same pixel grid (tileNum, 1024) with tileCoords; otherwise the first-stage interface returns a shape_mismatch error.
 - This operator must be used together with calc_render_fwd_clip_last_ids: `gs`, `tileCoords`, `offsets`, and `gsIds` are the same as the forward inputs; `lastCumsum`, `error`, and `lastIds` must be the corresponding forward outputs; and `vDepth` is obtained by adding a channel dimension to the forward `depth`.
 - The output vGs is cooperatively zeroed inside the operator before accumulation, so the caller does not need to pre-zero it.
+- alphaMax and gradAbs are required outputs of type FLOAT; when the corresponding bit is off an empty tensor ({0}) is allowed, and when on `alphaMax` has shape (nGauss) and `gradAbs` has shape (2, nGauss) in axis-major layout: `gradAbs[0*nGauss + gid]` is the x component and `gradAbs[1*nGauss + gid]` is the y component.
+- `support_features` is the feature-switch attribute (default 0; aclnn callers must pass it): `1 << 2` enables `alphaMax` and `1 << 3` enables `gradAbs`. When a bit is off, the corresponding output is neither computed nor written and an empty tensor ({0}) may be passed; when on, a correctly-shaped buffer is required (enforced by host tiling). The `gauss_splat` C++ wrapper (csrc) sets this attribute automatically based on whether `alphaMax`/`gradAbs` are passed (using a temporary buffer when absent); direct aclnn callers must set it explicitly. The kernel parses the mask bit by bit, so new features only need a new bit definition.
+- The caller must zero an enabled alphaMax/gradAbs once before the backward pass; the operator only performs atomic max/add. For multi-view rendering each view writes its own slice of the shared buffer.
 - For empty tensors (tileNum == 0 or nGauss == 0), the output vGs is all zeros.
 
 **Dimension Variable Description:**
@@ -333,4 +373,4 @@ aclnnStatus aclnnCalcRenderBwdClipLastids(
 
 ## Calling Example
 
-See tests/ops/test_calc_render_bwd.py (invoked automatically through the backward pass of `gauss_splat.calc_render`; for the low-level interface see gauss_splat/csrc/CalcRenderClipLastids.cpp).
+See tests/ops/test_calc_render_bwd.py and tests/ops/test_calc_render_bwd_signals.py (invoked automatically through the backward pass of `gauss_splat.calc_render`; the signals can be read from the provided `rast_ctx.alpha_max` / `rast_ctx.grad_abs`; for the low-level interface see gauss_splat/csrc/CalcRenderClipLastids.cpp).

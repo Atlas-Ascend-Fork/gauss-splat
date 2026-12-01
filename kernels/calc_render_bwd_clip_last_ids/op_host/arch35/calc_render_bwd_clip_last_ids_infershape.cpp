@@ -70,6 +70,12 @@ static ge::graphStatus InferShape4CalcRenderBwdClipLastids(gert::InferShapeConte
     // Copy: output shape = gs shape (vGs.shape = gs.shape, proto.md §4)
     *vGsShape = *gsShape;
 
+    // ---- densification signal outputs ----
+    // alphaMax / gradAbs keep an unknown output shape here so the caller may
+    // pass an empty tensor ({0}) when the corresponding support_features bit is
+    // off. When a bit is on, the host tiling enforces [N] / [2,N] before the
+    // kernel runs (see CalcRenderBwdClipLastids tiling).
+
     // ---- pixel-grid consistency (call-chain layer, see function comment) ----
     // Reference grid (T, P) and per-input expected dims; short-circuit on the
     // first violation. Rank-checked before GetDim to stay within bounds.

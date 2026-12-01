@@ -15,6 +15,9 @@
 using namespace NPU_NAME_SPACE;
 
 namespace {
+static constexpr int32_t SF_ALPHA_MAX = 1 << 2;
+static constexpr int32_t SF_GRAD_ABS = 1 << 3;
+
 void CheckTensor(const at::Tensor &tensor, const at::Tensor &gs,
                  at::ScalarType dtype, const char *name)
 {
@@ -72,7 +75,9 @@ at::Tensor calc_render_bwd_clip_last_ids(
     const at::Tensor &lastCumsum, const at::Tensor &error,
     const at::Tensor &gs, const at::Tensor &tileCoords,
     const at::Tensor &offsets, const at::Tensor &gsIds, const at::Tensor &lastIds,
-    const c10::optional<at::Tensor> &bgColor)
+    const c10::optional<at::Tensor> &bgColor,
+    const c10::optional<at::Tensor> &alphaMax,
+    const c10::optional<at::Tensor> &gradAbs)
 {
     CheckInputs(gs, tileCoords, offsets, gsIds);
     CheckTensor(vColor, gs, at::kFloat, "vColor");
@@ -87,8 +92,33 @@ at::Tensor calc_render_bwd_clip_last_ids(
     TORCH_CHECK(lastCumsum.sizes() == at::IntArrayRef({t, p}) &&
                 error.sizes() == lastCumsum.sizes() && lastIds.sizes() == lastCumsum.sizes(),
                 "lastCumsum, error and lastIds must have shape [T,P]");
+    const auto nGauss = gs.size(0);
+    int32_t supportFeatures = 0;
+    const bool calcAlphaMax = alphaMax.has_value() && alphaMax->defined();
+    const bool calcGradAbs = gradAbs.has_value() && gradAbs->defined();
+    if (calcAlphaMax) {
+        CheckTensor(*alphaMax, gs, at::kFloat, "alphaMax");
+        TORCH_CHECK(alphaMax->sizes() == at::IntArrayRef({nGauss}),
+                    "alphaMax must have shape [N] (one value per gaussian), got ", alphaMax->sizes());
+        supportFeatures |= SF_ALPHA_MAX;
+    }
+    if (calcGradAbs) {
+        CheckTensor(*gradAbs, gs, at::kFloat, "gradAbs");
+        TORCH_CHECK(gradAbs->sizes() == at::IntArrayRef({2, nGauss}),
+                    "gradAbs must have shape [2,N] (contiguous per-gaussian layout), got ", gradAbs->sizes());
+        supportFeatures |= SF_GRAD_ABS;
+    }
+    // Outputs stay REQUIRED: when a signal is disabled we still pass a
+    // correctly-shaped scratch buffer (discarded afterwards) so the op's
+    // REQUIRED-output and InferShape contracts are unchanged; the kernel skips
+    // all writes for that buffer.
+    at::Tensor alphaMaxOut = calcAlphaMax
+        ? *alphaMax : at::empty({0}, gs.options());
+    at::Tensor gradAbsOut = calcGradAbs
+        ? *gradAbs : at::empty({0}, gs.options());
     auto vGs = at::zeros_like(gs);
     EXEC_NPU_CMD(aclnnCalcRenderBwdClipLastids, vColor, vDepth, lastCumsum, error,
-                 gs, tileCoords, offsets, gsIds, lastIds, bgColor, vGs);
+                 gs, tileCoords, offsets, gsIds, lastIds, bgColor, supportFeatures,
+                 vGs, alphaMaxOut, gradAbsOut);
     return vGs;
 }

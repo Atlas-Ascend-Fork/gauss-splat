@@ -153,7 +153,7 @@ print(f"渲染深度形状: {render_depths.shape}")  # (1, 1080, 1920, 1)
 | :--------------------------------------- | :----------------------------------------------------------------------------------------------- |
 | `spherical_harmonics`                  | 球谐函数计算，支持自动反向传播，将方向向量转换为视角相关颜色                                     |
 | `projection_three_dims_gaussian_fused` | 投影筛选融合算子，完整的3D→2D投影流水线（协方差计算+投影变换+高斯筛选），支持自动反向传播       |
-| `calc_render`                          | 高斯溅射渲染计算，执行基于Tile的Alpha混合与深度计算，根据编译后端（clip_last_ids / clip_gsids）自动选择实现，支持自动反向传播 |
+| `calc_render`                          | 高斯溅射渲染计算，执行基于Tile的Alpha混合与深度计算，根据编译后端（clip_last_ids / clip_gsids）自动选择实现，支持自动反向传播；A5 `clip_lastids` 可通过 `rast_ctx` 获取 `alpha_max` / `grad_abs` 稠密化信号 |
 | `gaussian_sort`                        | 高斯球深度排序，对高斯球按深度进行Tile-based排序，用于渲染流水线                                 |
 | `flash_gaussian_build_mask`            | Flash渲染掩码构建，构建Flash Gaussian Splatting渲染所需的掩码和索引                              |
 | `gaussian_filter`                      | 高斯球筛选（低级API），独立筛选算子，通常在 `projection_three_dims_gaussian_fused`内部自动调用 |
@@ -276,7 +276,7 @@ bash tests/kernels/run_kernel_tests.sh     # 运行并打印结果
 
 > 说明：
 > - `build_kernel_tests.sh` 会把算子包内的 `aclnn_*.h` 链接到 `${ASCEND_TOOLKIT_HOME}/include/aclnnop/`。若该目录不可写，链接会失败并报 `aclnnop/...h: No such file or directory`，请改用可写的 include 目录或调整该目录权限。
-> - 渲染正/反向算子按架构区分：A2/A3 使用 `test_calc_render_fwd_double_clip_gsids`、`test_calc_render_bwd_var_clip_gsids`；A5 使用 `test_calc_render_clip_fwd_last_ids`、`test_calc_render_bwd_clip_last_ids`。脚本会根据当前构建的 vendor（`customize`/`customize_arch35`）自动跳过不适用的用例。
+> - 渲染正/反向算子按架构区分：A2/A3 使用 `test_calc_render_fwd_double_clip_gsids`、`test_calc_render_bwd_var_clip_gsids`；A5 使用 `test_calc_render_fwd_clip_last_ids`、`test_calc_render_bwd_clip_last_ids`。A5 反向的 `alpha_max`/`grad_abs` 稠密化信号由 `tests/ops/test_calc_render_bwd_signals.py` 覆盖。脚本会根据当前构建的 vendor（`customize`/`customize_arch35`）自动跳过不适用的用例。
 
 ## 💬更多信息
 

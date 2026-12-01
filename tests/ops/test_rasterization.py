@@ -53,6 +53,8 @@ def _gen_splats(n_gs, sh_degree, device='npu'):
         "opacities": opacities.to(device),
         "sh": sh.to(device),
         "is_channel_first": True,
+        "alpha_max_enable": True,
+        "grad_abs_enable": True,
     }
 
 
@@ -267,6 +269,8 @@ class TestRasterizerRasterization(TestCase):
                 self.assertEqual(meta["n_cameras"], 1)
                 self.assertIn("means2d", meta)
                 self.assertIn("radii", meta)
+                self.assertIn("alpha_max", meta)
+                self.assertIn("grad_abs", meta)
                 if getattr(gsplat_c, "use_arch35", False):
                     self.assertIsNotNone(meta["gaussian_ids"])
                     ids = meta["gaussian_ids"]
@@ -275,9 +279,28 @@ class TestRasterizerRasterization(TestCase):
                         self.assertGreaterEqual(ids.min().item(), 0)
                         self.assertLess(ids.max().item(), tc["n_gs"])
                         self.assertEqual(torch.unique(ids).numel(), ids.numel())
+                    self.assertIsNotNone(meta["alpha_max"])
+                    self.assertIsNotNone(meta["grad_abs"])
+                    self.assertEqual(tuple(meta["alpha_max"].shape), (1, 1, tc["n_gs"]))
+                    self.assertEqual(tuple(meta["grad_abs"].shape), (1, 1, 2, tc["n_gs"]))
+                else:
+                    self.assertIsNone(meta["alpha_max"])
+                    self.assertIsNone(meta["grad_abs"])
                 del splats, cam, meta
                 gc.collect()
                 torch.npu.empty_cache()
+
+    def test_rasterization_signals_disabled_by_default(self):
+        tc = self.test_cases[0]
+        splats, cam, size, tile_size, sh_degree = self._gen_inputs(tc)
+        splats.pop("alpha_max_enable", None)
+        splats.pop("grad_abs_enable", None)
+        _, _, meta = self._npu_exec(splats, cam, size, tile_size, sh_degree)
+        self.assertIsNone(meta["alpha_max"])
+        self.assertIsNone(meta["grad_abs"])
+        del splats, cam, meta
+        gc.collect()
+        torch.npu.empty_cache()
 
 
 class TestRasterizerStateCaching(TestCase):
@@ -530,6 +553,73 @@ class TestRasterizerMinimalGaussians(TestCase):
         )
         self.assertEqual(render_colors.shape[0], 1)
         self.assertEqual(render_depths.shape[0], 1)
+
+
+class TestRasterizerSignalRemap(TestCase):
+    """Single/both signal switches must expose the same original-dense-index layout."""
+
+    N_GS = 64
+    N_CULL = 16
+
+    def _gen_culling_inputs(self, width=64, height=64, tile_size=32, sh_degree=0):
+        torch.manual_seed(2026)
+        splats = _gen_splats(self.N_GS, sh_degree)
+        # Push the first N_CULL gaussians far outside the view frustum so
+        # gaussian_filter culls them and dense_indices becomes non-identity.
+        splats["means"][:, :self.N_CULL] = torch.tensor(
+            [[1.0e4], [1.0e4], [0.0]], dtype=torch.float32, device='npu')
+        cam = _gen_camera(width, height)
+        return splats, cam, (width, height), tile_size, sh_degree
+
+    def _run_case(self, is_alpha, is_grad):
+        splats, cam, size, tile_size, sh_degree = self._gen_culling_inputs()
+        splats["means"] = splats["means"].detach().requires_grad_(True)
+        splats["alpha_max_enable"] = is_alpha
+        splats["grad_abs_enable"] = is_grad
+        rasterizer = Rasterizer()
+        colors, _, meta = rasterizer.rasterization(
+            cam=cam, size=size, tile_size=tile_size,
+            active_sh_degree=sh_degree, splats=splats, camera_model="pinhole")
+        colors.sum().backward()
+        return meta
+
+    def _culled_mask(self, meta):
+        ids = meta["gaussian_ids"]
+        self.assertIsNotNone(ids)
+        self.assertLess(ids.numel(), self.N_GS)
+        mask = torch.ones(self.N_GS, dtype=torch.bool, device=ids.device)
+        mask[ids.long()] = False
+        return mask
+
+    def test_alpha_max_single_signal_remap_matches_both_on_culling(self):
+        if not getattr(gsplat_c, "use_arch35", False):
+            self.skipTest("densification signals are arch35-only")
+        meta_alpha = self._run_case(True, False)
+        self.assertIsNotNone(meta_alpha["alpha_max"])
+        self.assertIsNone(meta_alpha["grad_abs"])
+        mask = self._culled_mask(meta_alpha)
+        alpha = meta_alpha["alpha_max"].detach().reshape(-1)
+        self.assertEqual(float(alpha[mask].abs().max()), 0.0)
+
+        meta_both = self._run_case(True, True)
+        self.assertTrue(torch.allclose(
+            alpha, meta_both["alpha_max"].detach().reshape(-1),
+            rtol=1e-5, atol=1e-6))
+
+    def test_grad_abs_single_signal_remap_matches_both_on_culling(self):
+        if not getattr(gsplat_c, "use_arch35", False):
+            self.skipTest("densification signals are arch35-only")
+        meta_grad = self._run_case(False, True)
+        self.assertIsNone(meta_grad["alpha_max"])
+        self.assertIsNotNone(meta_grad["grad_abs"])
+        mask = self._culled_mask(meta_grad)
+        grad = meta_grad["grad_abs"].detach().reshape(2, -1)
+        self.assertEqual(float(grad[:, mask].abs().max()), 0.0)
+
+        meta_both = self._run_case(True, True)
+        self.assertTrue(torch.allclose(
+            grad, meta_both["grad_abs"].detach().reshape(2, -1),
+            rtol=1e-5, atol=1e-6))
 
 
 if __name__ == "__main__":

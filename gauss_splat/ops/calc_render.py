@@ -9,6 +9,7 @@
 
 import torch
 import gauss_splat.gsplat_c as _C
+from .rast_ctx import RastCtx
 
 
 def _validate_bg_color(bg_color):
@@ -28,7 +29,8 @@ class CalcRender(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, means, conic0s, conic1s, conic2s, opacities, colors,
-                depths, tile_coords, offsets, sorted_gs_ids, bg_color=None):
+                depths, tile_coords, offsets, sorted_gs_ids, bg_color=None, rast_ctx=None):
+        rast_ctx = RastCtx() if rast_ctx is None else rast_ctx
         ctx.has_depth = depths is not None
         ctx.render_method = getattr(_C, "sf_render_method", "clip_gsids")
         if ctx.render_method not in ("clip_lastids", "clip_gsids"):
@@ -47,7 +49,9 @@ class CalcRender(torch.autograd.Function):
         if ctx.render_method == "clip_lastids":
             color, depth, last_cumsum, error, last_ids = _C.calc_render_fwd_clip_last_ids(
                 gs, tile_coords, offsets, sorted_gs_ids, bg_color)
-            saved = (gs, tile_coords, offsets, sorted_gs_ids, last_cumsum, error, last_ids)
+            alpha_max = rast_ctx.alpha_max
+            grad_abs = rast_ctx.grad_abs
+            saved = (gs, tile_coords, offsets, sorted_gs_ids, last_cumsum, error, last_ids, alpha_max, grad_abs)
             if ctx.has_bg:
                 ctx.save_for_backward(*saved, bg_color)
             else:
@@ -77,10 +81,16 @@ class CalcRender(torch.autograd.Function):
         v_bg = None
         if ctx.render_method == "clip_lastids":
             saved = ctx.saved_tensors
-            gs, tile_coords, offsets, sorted_gs_ids, last_cumsum, error, last_ids = saved[:7]
-            bg_color = saved[7] if ctx.has_bg else None
+            gs, tile_coords, offsets, sorted_gs_ids, last_cumsum, error, last_ids, alpha_max, grad_abs = saved[:9]
+            if alpha_max is not None:
+                alpha_max.zero_()
+                alpha_max = alpha_max.reshape(-1)
+            if grad_abs is not None:
+                grad_abs.zero_()
+                grad_abs = grad_abs.reshape(2, -1)
+            bg_color = saved[9] if ctx.has_bg else None
             v_gs = _C.calc_render_bwd_clip_last_ids(v_color, v_depth, last_cumsum, error, gs,
-                        tile_coords, offsets, sorted_gs_ids, last_ids, bg_color)
+                        tile_coords, offsets, sorted_gs_ids, last_ids, bg_color, alpha_max, grad_abs)
             if bg_color is not None and ctx.needs_input_grad[10]:
                 v_bg = (v_color * torch.exp(last_cumsum).unsqueeze(0)).sum(dim=(1, 2))
         else:
@@ -88,11 +98,11 @@ class CalcRender(torch.autograd.Function):
             v_gs = _C.calc_render_bwd_var_clip_gsids(v_color, v_depth, last_cumsum, error, gs,
                         tile_coords, offsets, sorted_gs_ids, gs_clip, alpha_clip)
 
-        # 返回值个数必须等于 forward 入参个数（新增 bg_color 后为 11）。
+        # 返回值个数必须等于 forward 入参个数（新增 bg_color + rast_ctx 后为 12）。
         return (v_gs[:, :2].T, v_gs[:, 2], v_gs[:, 3], v_gs[:, 4],
                 v_gs[:, 5], v_gs[:, 6:9].T,
                 v_gs[:, 9:].T if ctx.has_depth else None,
-                None, None, None, v_bg)
+                None, None, None, v_bg, None)
 
 
 calc_render = CalcRender.apply

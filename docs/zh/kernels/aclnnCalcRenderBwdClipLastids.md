@@ -68,6 +68,20 @@ $$
 
 当 $o \cdot w$ 超过上界 0.999（$\alpha$ 被裁剪）时，不透明度、位置与锥面梯度按无效处理（置0），颜色/深度梯度仍按 $\alpha T_{i-1} v$ 正常累加；当 $\alpha$ 低于有效阈值 $\frac{1}{255}$ 时，该高斯球的全部梯度按无效处理（置0）。各像素的结果按高斯球ID原子累加，得到最终 $v\_Gs$。输出 $v\_Gs$ 由算子内部协作清零，调用方无需预先清零。
 
+
+除 $v\_Gs$ 外，反向过程还输出两个稠密化信号（按原始高斯球索引组织，供剪枝/生长直接消费）：
+
+$$
+alphaMax_i = \max_{p}\left(\alpha_i(p)\,T_{i-1}(p)\right), \qquad
+gradAbs_{a,i} = \sum_{p}\left|\frac{\partial L}{\partial \mu_{i,a}}\right|,\ a\in\{x,y\}
+$$
+
+- `alphaMax`：形状 $(N,)$，连续布局；$\alpha T_{i-1}$ 为逐像素混合权重（与颜色累加使用的 `at` 相同）。
+- `gradAbs`：形状 $(2,N)$，axis-major（地址为 `gradAbs[axis*N + gid]`），第一行 x 分量、第二行 y 分量。
+- 两者由调用方在反向开始前清零一次；算子内部仅做原子取最大/原子累加，不负责清零。
+- 与梯度裁剪一致：$\alpha<1/255$ 的像素不贡献任何信号；$o\cdot w>0.999$ 时位置/锥面梯度与 `gradAbs` 为 0，`alphaMax` 仍取裁剪后的 $\alpha T_{i-1}$。
+- 算子按单视角调用，`alphaMax`/`gradAbs` 为单视角的 $(N,)$/$(2,N)$；多视角共享 buffer 时由调用方为每个视角传入对应的 $[B,C,\cdot]$ 切片。
+
 ## 函数原型
 
 每个算子分为两段式接口，必须先调用"aclnnCalcRenderBwdClipLastidsGetWorkspaceSize"接口获取计算所需workspace大小以及包含了算子计算流程的执行器，再调用"aclnnCalcRenderBwdClipLastids"接口执行计算。
@@ -84,7 +98,10 @@ aclnnStatus aclnnCalcRenderBwdClipLastidsGetWorkspaceSize(
     const aclTensor *gsIds,
     const aclTensor *lastIds,
     const aclTensor *bgColorOptional,
+    int32_t          supportFeatures,
     const aclTensor *vGs,
+    const aclTensor *alphaMax,
+    const aclTensor *gradAbs,
     uint64_t        *workspaceSize,
     aclOpExecutor  **executor)
 ```
@@ -225,6 +242,26 @@ aclnnStatus aclnnCalcRenderBwdClipLastids(
       <td>√</td>
     </tr>
     <tr>
+      <td>alphaMax</td>
+      <td>输出</td>
+      <td>稠密化剪枝信号：每个高斯球在覆盖像素上的最大混合权重 $\alpha T_{i-1}$。</td>
+      <td>对应 `support_features` bit2 关闭时可传空 tensor（{0}）；开启时 shape 必须为 (nGauss,)，连续布局，调用方需在反向开始前清零一次。</td>
+      <td>FLOAT</td>
+      <td>ND</td>
+      <td>(nGauss)</td>
+      <td>√</td>
+    </tr>
+    <tr>
+      <td>gradAbs</td>
+      <td>输出</td>
+      <td>稠密化生长信号：每个高斯球在覆盖像素上的屏幕空间梯度绝对值累加 $(\sum_p |v_x|, \sum_p |v_y|)$。</td>
+      <td>对应 `support_features` bit3 关闭时可传空 tensor（{0}）；开启时 shape 必须为 (2, nGauss)，axis-major（地址为 gradAbs[axis*nGauss + gid]），调用方需在反向开始前清零一次。</td>
+      <td>FLOAT</td>
+      <td>ND</td>
+      <td>(2, nGauss)</td>
+      <td>√</td>
+    </tr>
+    <tr>
       <td>workspaceSize</td>
       <td>输出</td>
       <td>返回需要在Device侧申请的workspace大小。</td>
@@ -321,6 +358,9 @@ aclnnStatus aclnnCalcRenderBwdClipLastids(
 - vColor、vDepth、lastCumsum、error、lastIds必须与tileCoords共享同一像素网格 (tileNum, 1024)，否则第一段接口返回 shape_mismatch 错误。
 - 该算子需与calc_render_fwd_clip_last_ids配套使用，`gs`、`tileCoords`、`offsets`、`gsIds` 与前向输入一致，`lastCumsum`、`error`、`lastIds` 必须为前向对应输出，`vDepth` 由前向 `depth` 扩展通道维得到。
 - 输出vGs由算子内部协作清零后再累加，调用方无需预先清零。
+- alphaMax、gradAbs为必选输出，数据类型FLOAT；关闭对应位时可为空 tensor（{0}），开启时 `alphaMax`形状为(nGauss)、`gradAbs`形状为(2, nGauss)且为axis-major布局：`gradAbs[0*nGauss + gid]`为x分量、`gradAbs[1*nGauss + gid]`为y分量。
+- `support_features` 为特性开关属性（默认0，aclnn 调用方需显式传入）：`1 << 2` 启用 `alphaMax`，`1 << 3` 启用 `gradAbs`。对应位关闭时该输出不计算、不写出，可传空 tensor（{0}）；开启时必须传入形状正确的 buffer（host tiling 会校验）。`gauss_splat` 的 C++ 包装层（csrc）会根据 `alphaMax`/`gradAbs` 是否传入自动设置该属性（未传时使用临时 buffer），直接调用 aclnn 的调用方需显式设置。kernel 按位解析该掩码，后续新增特性只需追加位定义。
+- 已启用的 alphaMax、gradAbs 由调用方在反向开始前清零一次；算子内部只做原子取最大/原子累加。多视角场景下各视角写入共享buffer的对应切片。
 - 启用背景色时，前向叠加的背景色与反向修正使用的背景色必须是同一份（相同值），否则产生系统性梯度偏差。
 - 空tensor（tileNum为0或nGauss为0）场景下输出vGs全为0。
 
@@ -334,4 +374,4 @@ aclnnStatus aclnnCalcRenderBwdClipLastids(
 
 ## 调用示例
 
-见tests/ops/test_calc_render_bwd.py（通过 `gauss_splat.calc_render` 自动反向调用；底层接口见gauss_splat/csrc/CalcRenderClipLastids.cpp）。
+见 tests/ops/test_calc_render_bwd.py 与 tests/ops/test_calc_render_bwd_signals.py（通过 `gauss_splat.calc_render` 自动反向调用；信号可从传入的 `rast_ctx.alpha_max` / `rast_ctx.grad_abs` 读取；底层接口见 gauss_splat/csrc/CalcRenderClipLastids.cpp）。

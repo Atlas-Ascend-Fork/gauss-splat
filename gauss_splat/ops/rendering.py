@@ -25,6 +25,7 @@ from .gaussian_sort import gaussian_sort
 from .calc_render import calc_render
 from .get_render_schedule import get_render_schedule_cpp
 from .rast_ctx import RastCtx
+from .rast_ctx import OutputConfig
 
 
 class GaussianData(NamedTuple):
@@ -54,6 +55,8 @@ class ConfigData(NamedTuple):
     channel_first: bool = False          # 数据布局方式, True：通道数据为第一维
     clamp_color_min: bool = True         # 颜色曝光时是否做clamp到0的处理
     bg_color: Optional[Tensor] = None    # 背景色
+    alpha_max_enable: bool = False           # 是否计算Per-Gaussian 最大α_T
+    grad_abs_enable: bool = False            # 是否计算绝对值梯度
 
 
 def assert_check(condition, message):
@@ -255,7 +258,9 @@ class Rasterizer:
             scale_log=True,
             opacity_logit=True,
             channel_first=is_channel_first,
-            bg_color=_resolve_bg_color(splats)
+            bg_color=_resolve_bg_color(splats),
+            alpha_max_enable=splats.get("alpha_max_enable", False),
+            grad_abs_enable=splats.get("grad_abs_enable", False)
         )
 
         ### invoke enhance api
@@ -313,6 +318,8 @@ class Rasterizer:
             meta["view_infos"] = infos
             for key in ("means2d", "radii", "proj_filter"):
                 meta[key] = torch.cat([info[key] for info in infos], dim=1)
+            meta["alpha_max"] = None
+            meta["grad_abs"] = None
             meta["gaussian_ids"] = None
             meta["n_cameras"] = C
             alphas = (torch.cat(alphas_per_view, dim=0)
@@ -331,7 +338,11 @@ class Rasterizer:
         colors = (colors + 0.5).clip(min=0.0)
 
         rast_ctx = self.rast_ctx if rast_ctx is None else rast_ctx
-        rast_ctx.prealloc_if_need(B, C, num_gs, means.device)
+        output_config = OutputConfig(
+            alpha_max_enable=config.alpha_max_enable,
+            grad_abs_enable=config.grad_abs_enable,
+        )
+        rast_ctx.prealloc_if_need(B, C, num_gs, means.device, output_config)
         vi = torch.ones(B, C, num_gs, dtype=torch.float32, device=means.device)
         sigma = torch.tensor([1.0], dtype=torch.float32, device=means.device)
         means2d, depths, conics, opacities, radius, covars2d, colors, cnt, proj_filter, vi_culling = projection_three_dims_gaussian_fused(
@@ -435,6 +446,7 @@ class Rasterizer:
                     lb_sched,
                     sorted_gs_id,
                     bg_color,
+                    rast_ctx,
                 )
                 cf_render_colors = self.tile2image(
                     cf_render_colors.permute(1, 2, 0), height, width
@@ -465,5 +477,7 @@ class Rasterizer:
             "n_cameras": C,
             "proj_filter": proj_filter,
             "n_gaussians": num_gs,
+            "alpha_max": rast_ctx.alpha_max,
+            "grad_abs": rast_ctx.grad_abs,
         }
         return render_colors, render_depths, None, meta

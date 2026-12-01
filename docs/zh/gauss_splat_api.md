@@ -39,6 +39,8 @@
   - `opacities` (Tensor): 不透明度（logits），形状 (N,)
   - `sh` (Tensor): 合并后的球谐系数，形状 (K, 3, N)，其中 K 至少为 (active_sh_degree + 1)²
   - `bg_color` (Tensor/tuple/list, optional): A5 `clip_lastids` 专用背景色 RGB，形状 (3,)；None 表示关闭；传入即启用背景色；Tensor 可设置 `requires_grad`。
+  - `alpha_max_enable` (bool, optional): A5 `clip_lastids` 下是否预分配并输出 Per-Gaussian 最大 `α·T` 稠密化信号，默认 False。该开关在初始化时确定，运行期不支持切换。
+  - `grad_abs_enable` (bool, optional): A5 `clip_lastids` 下是否预分配并输出绝对值梯度稠密化信号，默认 False。该开关在初始化时确定，运行期不支持切换。
 - `camera_model` (str): 相机模型，可选值: "pinhole", "ortho", "fisheye"，默认为"pinhole"
 
 **返回值**:
@@ -66,6 +68,8 @@ render_colors, render_depth, info = rasterizer.rasterization(
     camera_model="pinhole"
 )
 ```
+
+> **`alpha_max_enable`/`grad_abs_enable` 稠密化信号的使用限制：不支持多图 overlap。** 开启这两个信号时，当前实现只支持“一次 forward → 一次 backward → 再处理下一张图”的顺序调用。不要在同一个 `Rasterizer` 上先 forward 多张图、再统一 backward（包括梯度累积、多 loss 合并、checkpoint 重算等会让多个计算图同时存活的场景）。`RastCtx` 中的 `alpha_max`、`grad_abs` 的 buffer 会跨图复用，长期保留 `info`/输出还会拖住 autograd 节点和显存。若业务需要多图累积，需要为每个 graph 提供独立的 `RastCtx`/信号 buffer（当前未提供），或改为逐图 forward→backward 完成后再处理下一张。未开启这两个信号时，本条限制不涉及这两个 buffer。
 
 ---
 
@@ -142,6 +146,13 @@ means2d, depths, conics, opacities, radius, covars2d, colors, cnt, proj_filter, 
 - `offsets` (Tensor): 偏移量，形状 (vectorCnt + (TileNum * 2))
 - `sorted_gs_ids` (Tensor): 排序后的高斯点ID，形状 (totalGauss)
 - `bg_color` (Tensor, optional): 背景色 RGB，形状 (3,)，float32；None 表示关闭（仅 A5 `clip_lastids`）。需与输入同 device；传入 `requires_grad=True` 的张量时，反向返回 `dL/dbg = Σ T_K·v_color`；是否加入优化器由调用方决定。
+- `rast_ctx` (RastCtx, optional): 光栅化上下文，默认自动创建。A5 `clip_lastids` 下，`alpha_max/grad_abs` 不是函数返回值，而是写进 `rast_ctx` 里：
+  - 先告诉它要哪几个信号：`prealloc_if_need(..., OutputConfig(alpha_max_enable=..., grad_abs_enable=...))`。要 `alpha_max` 就把 `alpha_max_enable` 传 `True`；要 `grad_abs` 就把 `grad_abs_enable` 传 `True`；不要就传 `False`。
+  - 反向时只往“已经要了的”那几块内存里写；没要的保持 `None`，也不会算。
+  - 写之前 `CalcRender.backward` 会先把它们清零，不用你自己清。
+  - 最好两个一起开或一起关。只开一个的话，`info` 里只有开的那一个；而且后面 projection 做信号重映射时要求两个都在，只开一个就不会走重映射。
+  - 如果你是绕过 `calc_render` 直接调底层 aclnn 算子，那就得自己清零，并且自己把 `support_features` 传进去。
+  - 非 A5 或非 `clip_lastids` 后端没有这两个信号。
 
 **返回值**:
 
@@ -150,6 +161,12 @@ means2d, depths, conics, opacities, radius, covars2d, colors, cnt, proj_filter, 
   - `depth` (Tensor): 渲染的深度图像，形状 (1, tileNum, nPixel)
 - 如果不提供`depths`:
   - `color` (Tensor): 渲染的颜色图像，形状 (3, tileNum, nPixel)
+
+> 稠密化信号不是返回值，而是写入 `rast_ctx` 的 buffer：`alpha_max` 为每个高斯球在覆盖像素上的最大混合权重 `max(α·T)`，`grad_abs` 为 `(Σ|∂L/∂μ_x|, Σ|∂L/∂μ_y|)`，按 `[B,C,N]`/`[B,C,2,N]` 组织，供 `DensifyLongAxisSplitStrategy` 等消费。
+>
+> 底层 `aclnnCalcRenderBwdClipLastids` 的 `support_features` 掩码（`1 << 2`=alphaMax，`1 << 3`=gradAbs）由 gauss_splat 的 C++ 包装层（csrc）根据 `alphaMax`/`gradAbs` 是否传入自动置位，`calc_render` 调用方无需单独传掩码。是否启用由初始化时的 `alpha_max_enable`/`grad_abs_enable` 决定，运行期不支持切换。
+>
+> **多图限制**：开启稠密化信号时，`rast_ctx.alpha_max/grad_abs` 是跨图复用的预分配 buffer，同一 `RastCtx` 不支持“先 forward 多张图、再统一 backward”。多图 overlap 时后一次 forward/backward 会覆盖前一次的信号，`info` 会串数据，并可能触发 `modified by an inplace operation` version 错误。请按“一张图 forward→backward 完成后再处理下一张”使用，或为每个 graph 使用独立的 `RastCtx`/信号 buffer（当前未提供）。
 
 **示例**:
 
@@ -166,6 +183,16 @@ render_colors_bg, render_depths_bg = gauss_splat.calc_render(
     opacities[b, c], colors[b, c], depths[b, c].unsqueeze(0),
     pix_coords, lb_sched, sorted_gs_id, torch.tensor([0.2, 0.4, 0.6], device=means2d.device)
 )
+# 可选稠密化信号（A5 clip_lastids）：传入已 prealloc 的 RastCtx
+from gauss_splat.ops.rast_ctx import RastCtx, OutputConfig
+rast_ctx = RastCtx()
+rast_ctx.prealloc_if_need(1, 1, means2d.shape[-1], means2d.device, OutputConfig(alpha_max_enable=True, grad_abs_enable=True))
+render_colors, render_depths = gauss_splat.calc_render(
+    means2d[b, c], conics[b, c, 0], conics[b, c, 1], conics[b, c, 2],
+    opacities[b, c], colors[b, c], depths[b, c].unsqueeze(0),
+    pix_coords, lb_sched, sorted_gs_id, None, rast_ctx
+)
+# backward 之后：rast_ctx.alpha_max -> (B,C,N), rast_ctx.grad_abs -> (B,C,2,N)
 ```
 
 ---

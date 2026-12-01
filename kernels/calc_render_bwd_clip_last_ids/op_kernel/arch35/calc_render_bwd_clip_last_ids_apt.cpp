@@ -25,6 +25,11 @@
 
 using namespace AscendC;
 
+// support_features bit assignment (kept at file scope so the kernel entry can
+// read them; the tiling key carries the raw mask).
+static constexpr int32_t SF_ALPHA_MAX = 1 << 2;
+static constexpr int32_t SF_GRAD_ABS = 1 << 3;
+
 namespace NsCalcRenderBwdClipLastids {
 
 // ---------------------------------------------------------------------------
@@ -61,13 +66,16 @@ public:
         GM_ADDR tileCoords, GM_ADDR offsets, GM_ADDR gsIds, GM_ADDR lastIds,
         int64_t nPixel, int64_t tileNum, int64_t nGauss,
         int64_t offsetsLen, int64_t gsIdsLen,
-        GM_ADDR bgColor, GM_ADDR vGs)
+        GM_ADDR bgColor, GM_ADDR vGs, GM_ADDR alphaMax, GM_ADDR gradAbs,
+        bool calcAlphaMax, bool calcGradAbs)
     {
         nPixel_ = nPixel;
         tileNum_ = tileNum;
         nGauss_ = nGauss;
         offsetsLen_ = offsetsLen;                       // S (spec formula SN)
         gsIdsLen_ = gsIdsLen;                           // G (spec formula gsIds.shape[0])
+        calcAlphaMax_ = calcAlphaMax;
+        calcGradAbs_ = calcGradAbs;
         useBgColor_ = (bgColor != nullptr) ? 1 : 0;
         calPixel_ = MinI64(nPixel_, static_cast<int64_t>(THREAD_NUM));  // = min(nPixel, 1024)
         copyPixel_ = (calPixel_ + 7) & ~static_cast<int64_t>(7);        // 32B-aligned MTE2 element count
@@ -100,6 +108,12 @@ public:
             bgColorGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(bgColor));  // [3] bg_color
         }
         vGsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(vGs));        // output (cleared by ZeroVGs)
+        if (calcAlphaMax_) {
+            alphaMaxGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(alphaMax));
+        }
+        if (calcGradAbs_) {
+            gradAbsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gradAbs));
+        }
 
         // —— UB layout: allocate the 15 live partitions in one buffer ——
         UbBuffInit();
@@ -460,8 +474,11 @@ private:
                                                            (__ubuf__ int64_t *)gsIdsBatchUb_.GetPhyAddr(),
                                                            (__ubuf__ float *)bwdAccUb_.GetPhyAddr(),
                                                            (__gm__ float *)vGsGm_.GetPhyAddr(),
+                                                           (__gm__ float *)alphaMaxGm_.GetPhyAddr(),
+                                                           (__gm__ float *)gradAbsGm_.GetPhyAddr(),
                                                            (__ubuf__ float *)bgColorUb_.GetPhyAddr(),
-                                                           (__ubuf__ float *)tFinalUb_.GetPhyAddr());
+                                                           (__ubuf__ float *)tFinalUb_.GetPhyAddr(),
+                                                           calcAlphaMax_, calcGradAbs_);
             } else {
                 asc_vf_call<BwdSimtCompute<VF_THREADS, false>>(dim3{VF_THREADS, 1, 1},
                                                             (__ubuf__ float *)tileCoordXUb_.GetPhyAddr(),
@@ -476,8 +493,11 @@ private:
                                                             (__ubuf__ int64_t *)gsIdsBatchUb_.GetPhyAddr(),
                                                             (__ubuf__ float *)bwdAccUb_.GetPhyAddr(),
                                                             (__gm__ float *)vGsGm_.GetPhyAddr(),
+                                                            (__gm__ float *)alphaMaxGm_.GetPhyAddr(),
+                                                            (__gm__ float *)gradAbsGm_.GetPhyAddr(),
                                                             (__ubuf__ float *)bgColorUb_.GetPhyAddr(),
-                                                            (__ubuf__ float *)tFinalUb_.GetPhyAddr());
+                                                            (__ubuf__ float *)tFinalUb_.GetPhyAddr(),
+                                                            calcAlphaMax_, calcGradAbs_);
             }
             PipeBarrier<PIPE_ALL>();                     // batch isolation: VF writes -> next batch MTE2 reads
             i = batchStart - 1;
@@ -539,8 +559,12 @@ private:
     LocalTensor<int32_t> maxLastIdsUb_;
     LocalTensor<float> bgColorUb_;      // 32B 槽：背景色 RGB（bg_color 特性）
     LocalTensor<float> tFinalUb_;       // 4KB：前向 s_K 固化（T_K 来源；批循环会改写 lastCumsum）
-    LocalTensor<float> bwdAccUb_; // K*10 floats：每批跨 warp 原子累加器 [batchSlot][attribute]
+    LocalTensor<float> bwdAccUb_; // K*13 floats：每批跨 warp 原子累加器 [batchSlot][attribute+signal]
+    GlobalTensor<float> alphaMaxGm_;
+    GlobalTensor<float> gradAbsGm_;
     int32_t useBgColor_ = 0;            // 1 = 可选背景色存在
+    bool calcAlphaMax_ = false;         // support_features bit2
+    bool calcGradAbs_ = false;          // support_features bit3
 };
 
 } // namespace NsCalcRenderBwdClipLastids
@@ -562,7 +586,7 @@ private:
 extern "C" __global__ __aicore__ void calc_render_bwd_clip_lastids(
     GM_ADDR vColor, GM_ADDR vDepth, GM_ADDR lastCumsum, GM_ADDR error, GM_ADDR gs,
     GM_ADDR tileCoords, GM_ADDR offsets, GM_ADDR gsIds, GM_ADDR lastIds,
-    GM_ADDR bgColor, GM_ADDR vGs,
+    GM_ADDR bgColor, GM_ADDR vGs, GM_ADDR alphaMax, GM_ADDR gradAbs,
     GM_ADDR workspace, GM_ADDR tiling)
 {
     // AIV (AI Vector) only task type (baseline-consistent entry; no
@@ -606,10 +630,18 @@ extern "C" __global__ __aicore__ void calc_render_bwd_clip_lastids(
     TPipe pipe;
 
     NsCalcRenderBwdClipLastids::CalcRenderBwdClipLastidsKernel op;
+
+    // support_features is the last field of the 60-byte TilingData
+    // (nPixel..useTwoPass = 56 bytes, support_features at byte offset 56).
+    const int32_t supportFeatures =
+        *(reinterpret_cast<__gm__ int32_t*>(tilingPtr + 56));
+    const bool calcAlphaMax = (supportFeatures & SF_ALPHA_MAX) != 0;
+    const bool calcGradAbs = (supportFeatures & SF_GRAD_ABS) != 0;
     op.Init(vColor, vDepth, lastCumsum, error, gs,
             tileCoords, offsets, gsIds, lastIds,
             nPixelTiling, tileNumTiling, nGaussTiling,
-            offsetsLenTiling, gsIdsLen, bgColor, vGs);
+            offsetsLenTiling, gsIdsLen, bgColor, vGs, alphaMax, gradAbs,
+            calcAlphaMax, calcGradAbs);
 
     // —— vGs kernel-side zero init (file-header VGS ZERO INIT note): the spec
     //    output semantics are vGs = 0 + Σ contributions (golden np.zeros +

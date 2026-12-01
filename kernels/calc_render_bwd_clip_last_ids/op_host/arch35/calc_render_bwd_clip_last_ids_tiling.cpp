@@ -27,11 +27,11 @@
 //     §7  TilingData 6 字段赋值（TilingData.md §1 契约：前 3 字段 kernel 按偏移
 //         0/1/2 × int64 裸解析，顺序不可调整）+ useTwoPass 恒 0
 //     §9  整体结构（调用顺序 = 平台查询 → UB 预算 → shape 提取 → BlockDim →
-//         填 TilingData → SetTilingKey(0)/SetBlockDim/workspace(0) → 序列化）
+//         填 TilingData（含 support_features）→ SetTilingKey(0)/SetBlockDim/workspace(0) → 序列化）
 //
-//   Branch decision (BranchRoute.md §1/§2): tilingKey 集 = {0}（单模板单分支），
-//   无条件 SetTilingKey(0)；负向场景（ubSize==0 / shape 指针空）不路由、
-//   直接 GRAPH_FAILED；空 Tensor 短路仅改 BlockDim 不改 key。
+//   Branch decision: tilingKey 固定为注册值 0；support_features 位掩码写入
+//   TilingData 字段，kernel 侧按位解析；负向场景（ubSize==0 / shape 指针空）
+//   不路由、直接 GRAPH_FAILED；空 Tensor 短路仅改 BlockDim 不改 key。
 //
 //   Registration per HostTiling.md §8:
 //     IMPL_OP_OPTILING(CalcRenderBwdClipLastids).Tiling(TilingFunc) — static entry,
@@ -64,6 +64,8 @@ constexpr size_t SHAPE_IDX_OFFSETS = 6U;     // offsets    [S]
 constexpr size_t SHAPE_IDX_GSIDS = 7U;       // gsIds      [G]
 constexpr size_t SHAPE_IDX_BG_COLOR = 9U;     // bgColor [3]（可选，bg_color 特性）
 
+static constexpr size_t SUPPORT_FEATURES_INDEX = 0U;
+
 
 // DCache 预留（字节）：ubSize > DCACHE_SIZE 时可用 UB = ubSize − 64KB
 // （Ascend950 实测 248KB → 184KB；禁止硬编码 192/248KB 兜底，HostTiling.md §4）.
@@ -78,7 +80,7 @@ constexpr uint64_t DCACHE_SIZE = 64ULL * 1024ULL;
 //   → UB 预算（SetLocalMemorySize(ubSize − 64KB)，仅 ubSize > 64KB 时调用）
 //   → shape 提取（tileCoords/gs 指针判空 → nPixel/tileNum/nGauss 动态读取）
 //   → BlockDim 决策（空 Tensor 短路 =1，否则 = aivNum）
-//   → 填 TilingData 6 字段 + SetTilingKey(0)/SetBlockDim/workspace(0)
+//   → 填 TilingData（含 support_features）+ SetTilingKey(0)/SetBlockDim/workspace(0)
 //   → SaveToBuffer 序列化 → GRAPH_SUCCESS.
 // ---------------------------------------------------------------------------
 static ge::graphStatus TilingFuncCalcRenderBwdClipLastids(gert::TilingContext* context)
@@ -263,6 +265,44 @@ static ge::graphStatus TilingFuncCalcRenderBwdClipLastids(gert::TilingContext* c
     td.set_offsetsLen(offsetsLen); // offsets.shape[0]：kernel 几何定位三段布局 VN = max(S-2T,0)
     td.set_gsIdsLen(gsIdsLen);     // gsIds.shape[0]：kernel posC = clip(pos, 0, G-1) 裁剪上界
 
+    auto attrs = context->GetAttrs();
+    uint32_t support_features = 0;
+    if (attrs != nullptr) {
+        const int32_t *maskPtr = attrs->GetAttrPointer<int32_t>(SUPPORT_FEATURES_INDEX);
+        if (maskPtr != nullptr) {
+            support_features = static_cast<uint32_t>(*maskPtr);
+        }
+    }
+
+    // ===== signal output shape contract =====
+    // The disabled bit may pass an empty tensor ({0}) as scratch; the enabled
+    // bit must pass the real [N] / [2,N] buffer, otherwise the kernel atomics
+    // would write out of bounds. InferShape deliberately leaves these two
+    // outputs unknown, so the host tiling is the shape gate.
+    if ((support_features & (1U << 2)) != 0U) {
+        const gert::StorageShape* alphaShape = context->GetOutputShape(1);
+        OP_CHECK_NULL_WITH_CONTEXT(context, alphaShape);
+        if (alphaShape->GetStorageShape().GetDimNum() != 1U
+            || alphaShape->GetStorageShape().GetDim(0) != nGauss) {
+            OP_LOGE(context->GetNodeName(),
+                     "alphaMax output must be [%ld] when support_features bit2 is set",
+                     static_cast<long>(nGauss));
+            return ge::GRAPH_FAILED;
+        }
+    }
+    if ((support_features & (1U << 3)) != 0U) {
+        const gert::StorageShape* gradShape = context->GetOutputShape(2);
+        OP_CHECK_NULL_WITH_CONTEXT(context, gradShape);
+        if (gradShape->GetStorageShape().GetDimNum() != 2U
+            || gradShape->GetStorageShape().GetDim(0) != 2
+            || gradShape->GetStorageShape().GetDim(1) != nGauss) {
+            OP_LOGE(context->GetNodeName(),
+                     "gradAbs output must be [2,%ld] when support_features bit3 is set",
+                     static_cast<long>(nGauss));
+            return ge::GRAPH_FAILED;
+        }
+    }
+
     OP_LOGI(context->GetNodeName(),
             "tiling: nPixel=%ld, tileNum=%ld, nGauss=%ld, offsetsLen=%ld, gsIdsLen=%ld, ubSize=%lu, blockDim=%u",
             static_cast<long>(nPixel), static_cast<long>(tileNum), static_cast<long>(nGauss),
@@ -271,7 +311,10 @@ static ge::graphStatus TilingFuncCalcRenderBwdClipLastids(gert::TilingContext* c
 
     // ===== 下发框架调度参数（HostTiling.md §7）=====
     context->SetBlockDim(blockDim);
-    context->SetTilingKey(0);     // 显式单值 key=0（BranchRoute.md §1：单分支）
+    // 信号开关作为 TilingData 字段下发，tiling key 保持注册值 0（用 key 承载
+    // 任意掩码会导致 kernel funcEntry 查找失败）。
+    td.set_support_features(static_cast<int32_t>(support_features));
+    context->SetTilingKey(0);
     // TOPK-13（Task 36 F5）：kernel 入口使用全核同步 SyncAll<true>（vGs 协作清零
     // 序言，calc_render_bwd_clip_last_ids_apt.cpp），多流场景下 tiling 必须下发
     // BATCH_MODE_SCHEDULE 调度模式，否则 SyncAll 可能卡死。

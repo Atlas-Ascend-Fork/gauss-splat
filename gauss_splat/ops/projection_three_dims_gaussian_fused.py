@@ -124,6 +124,8 @@ class ProjectionThreeDimsGaussianFused(Function):
             )
 
         cnt = cnt_float.to(torch.int32)
+        alpha_max = rast_ctx.alpha_max
+        grad_abs = rast_ctx.grad_abs
         outputs = rast_ctx.outputs_for_proj_backward()
         if rast_ctx.features.proj_backward_culling:
             colors_culling = colors_culling[..., :3, :].contiguous()
@@ -135,8 +137,8 @@ class ProjectionThreeDimsGaussianFused(Function):
                 None, None, None, None, *outputs)
         ctx.width = width
         ctx.height = height
-        ctx.alpha_max = rast_ctx.alpha_max
-        ctx.grad_abs = rast_ctx.grad_abs
+        ctx.alpha_max = alpha_max
+        ctx.grad_abs = grad_abs
         ctx.features = rast_ctx.features
         filter_ret = filter_float if rast_ctx.features.proj_backward_culling else proj_filter
         # `means2d_culling` is a long-lived buffer cached in `rast_ctx` and rewritten in
@@ -212,12 +214,20 @@ class ProjectionThreeDimsGaussianFused(Function):
             # (B, C) and trim to the documented (BC, max_compact_count) shape.
             dense_indices = dense_indices.reshape(BC, N)[:, :max_compact_count].contiguous()
 
-        ### alpha max out and grad abs features
-        if alpha_max is not None and grad_abs is not None:
+        ### alpha max out and grad abs features (independent switches; remap to original dense ids)
+        has_alpha = alpha_max is not None
+        has_grad = grad_abs is not None
+        if has_alpha or has_grad:
             support_features |= (1 << 3)
-            alpha_max_out_stried = torch.as_strided(alpha_max, size=(BC, 1, N), stride=(N, N, 1))
-            v_means2d_abs_stried = torch.as_strided(grad_abs, size=(BC, 2, N), stride=(N * 2, N, 1))
-            v_colors_culling = torch.cat((v_colors_culling, alpha_max_out_stried, v_means2d_abs_stried), dim=1)
+            if has_alpha:
+                alpha_ch = torch.as_strided(alpha_max, size=(BC, 1, N), stride=(N, N, 1))
+            else:
+                alpha_ch = torch.empty((BC, 1, N), dtype=means.dtype, device=means.device)
+            if has_grad:
+                grad_ch = torch.as_strided(grad_abs, size=(BC, 2, N), stride=(N * 2, N, 1))
+            else:
+                grad_ch = torch.empty((BC, 2, N), dtype=means.dtype, device=means.device)
+            v_colors_culling = torch.cat((v_colors_culling, alpha_ch, grad_ch), dim=1)
 
         [output.zero_() for output in outputs if output is not None]
         v_pw, v_quats, v_scales, v_r, v_colors, v_opacities, v_viewmats, v_ks, v_vi, v_sigma = \
@@ -249,10 +259,11 @@ class ProjectionThreeDimsGaussianFused(Function):
                 outputs
         )
 
-        ### copy alpha max and grad abs out.
-        if alpha_max is not None and grad_abs is not None:
-            ctx.alpha_max.copy_(v_colors[:, 3:4, :].contiguous().view(B, C, -1))
-            ctx.grad_abs.copy_(v_colors[:, 4:6, :].contiguous().view(B, C, 2, -1))
+        ### copy alpha max and grad abs out (compact -> original dense remap, per signal).
+        if has_alpha:
+            alpha_max.copy_(v_colors[:, 3:4, :].contiguous().view(B, C, -1))
+        if has_grad:
+            grad_abs.copy_(v_colors[:, 4:6, :].contiguous().view(B, C, 2, -1))
         
         ### Pure channel-first autograd: gradients must be [B, D, N].
         ### The arch22 (A2/A3) backward kernel still emits parameter grads in
@@ -261,6 +272,9 @@ class ProjectionThreeDimsGaussianFused(Function):
             v_pw = v_pw.transpose(1, 2).contiguous()
             v_quats = v_quats.transpose(1, 2).contiguous()
             v_scales = v_scales.transpose(1, 2).contiguous()
+        
+        if v_colors.shape[1] > 3:
+            v_colors = v_colors[:, :3, :].contiguous()
 
         ### deflate the v_viewmats and v_ks (pose refine)
         v_viewmats = None if v_viewmats is None else v_viewmats.view(B, C, 4, 4)

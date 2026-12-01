@@ -119,7 +119,12 @@ constexpr int LAST_IDS_UB_FLOATS = 1024;              // lastIdsUb capacity (int
 // ---------------------------------------------------------------------------
 // Per-batch UB-atomic accumulator: accUb[batchSlot][attribute]
 // ---------------------------------------------------------------------------
-constexpr int ACC_UBAT_FLOATS = KERNEL_GS_PER_BATCH * NUM_GS_ATTRIBUTES; // K*10 floats (K=512 -> 5,120 floats = 20KB)
+constexpr int NUM_SIGNAL_ATTRIBUTES = 3; // alphaMax, gradAbsX, gradAbsY
+constexpr int ACC_STRIDE = NUM_GS_ATTRIBUTES + NUM_SIGNAL_ATTRIBUTES; // 13
+constexpr int ATTR_ALPHA_MAX = NUM_GS_ATTRIBUTES;     // 10
+constexpr int ATTR_GRAD_ABS_X = NUM_GS_ATTRIBUTES + 1; // 11
+constexpr int ATTR_GRAD_ABS_Y = NUM_GS_ATTRIBUTES + 2; // 12
+constexpr int ACC_UBAT_FLOATS = KERNEL_GS_PER_BATCH * ACC_STRIDE; // K*13 floats (K=512 -> 6,656 floats = 26KB)
 
 // Single-buffer layout in float-sized slots. The int32/int64 partitions use
 // the same arena through ReinterpretCast; each partition starts on 32B.

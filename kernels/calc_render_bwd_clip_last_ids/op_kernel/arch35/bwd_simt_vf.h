@@ -35,13 +35,13 @@
 #include "bwd_constants.h"
 namespace NsCalcRenderBwdClipLastids {
 // Macro to call BwdSimtPixel with gsAttr row fields.
-#define BWD_PIX_CALL(S, PX, PY, VR, VG, VB, VD, ROW, BUF) \
+#define BWD_PIX_CALL(S, PX, PY, VR, VG, VB, VD, ROW, BUF, CALC_AM, CALC_GA) \
     BwdSimtPixel<HasBg>(BUF, ROW, PX, PY, \
         BUF[ROW+ATTR_CONIC_0], BUF[ROW+ATTR_CONIC_1], \
         BUF[ROW+ATTR_CONIC_2], BUF[ROW+ATTR_OPACITY], \
         BUF[ROW+ATTR_COLOR_R], BUF[ROW+ATTR_COLOR_G], \
         BUF[ROW+ATTR_COLOR_B], BUF[ROW+ATTR_DEPTH], \
-        VR, VG, VB, VD, S)
+        VR, VG, VB, VD, S, CALC_AM, CALC_GA)
 
 // Per-pixel mutable state extracted from BwdSimtCompute to keep the function
 // under the 50-line codecheck limit. All gradient accumulators and
@@ -53,6 +53,8 @@ struct PixelState {
     float cumR, cumG, cumB, cumD;     // running cumsum of (alpha*trans*color)
     float vx, vy, vc0, vc1, vc2, vo;  // per-gaussian gradient outputs
     float r, g, b, d;                 // per-gaussian color/depth contribution
+    float max_alpha;                  // per-gaussian max(alpha * T)
+    float grad_abs_x, grad_abs_y;     // per-gaussian sum |dL/dx|, |dL/dy|
     bool valid;                       // pixel still active for this gaussian
     float vTbg, tFinal;               // bg_color path seeds (HasBg only)
 #if GS_BWD_TRANS_MUL
@@ -108,7 +110,8 @@ __simt_callee__ __aicore__ inline void BwdSimtPixel(
     __ubuf__ float* gsAttrBatchUb, int row, float px, float py,
     float c0, float c1, float c2, float opacity,
     float cr, float cg, float cb, float cd,
-    float vr, float vg, float vb, float vd, PixelState& s)
+    float vr, float vg, float vb, float vd, PixelState& s,
+    bool calcAlphaMax, bool calcGradAbs)
 {
     const float dx = gsAttrBatchUb[row+ATTR_MEAN_X] - px;
     const float dy = gsAttrBatchUb[row+ATTR_MEAN_Y] - py;
@@ -117,6 +120,7 @@ __simt_callee__ __aicore__ inline void BwdSimtPixel(
     const float alpha = fminf(ALPHA_UPPER_BOUND, raw);
     s.valid = alpha >= ALPHA_THRESHOLD;
     s.vx=0; s.vy=0; s.vc0=0; s.vc1=0; s.vc2=0; s.vo=0; s.r=0; s.g=0; s.b=0; s.d=0;
+    s.max_alpha=0; s.grad_abs_x=0; s.grad_abs_y=0;
     if (s.valid) {
         const float oneMinus = 1.0f - alpha;
 #if (GS_BWD_TRANS_MUL || GS_BWD_VA_FACTOR)
@@ -134,6 +138,7 @@ __simt_callee__ __aicore__ inline void BwdSimtPixel(
 #endif
         const float at = alpha * transm;
         s.r=at*vr; s.g=at*vg; s.b=at*vb; s.d=at*vd;
+        if (calcAlphaMax) { s.max_alpha = at; }
 #if GS_BWD_VA_FACTOR
         const float dotp  = cr*vr + cg*vg + cb*vb + cd*vd;
         const float cdotp = s.cumR*vr + s.cumG*vg + s.cumB*vb + s.cumD*vd;
@@ -150,6 +155,7 @@ __simt_callee__ __aicore__ inline void BwdSimtPixel(
         const float vw = -opacity*s.vo;
         s.vx = (c0*dx+c1*dy)*vw;
         s.vy = (c1*dx+c2*dy)*vw;
+        if (calcGradAbs) { s.grad_abs_x = fabsf(s.vx); s.grad_abs_y = fabsf(s.vy); }
         s.vc0 = 0.5f*vw*dx*dx; s.vc1 = vw*dx*dy; s.vc2 = 0.5f*vw*dy*dy;
         s.cumR += at*cr; s.cumG += at*cg; s.cumB += at*cb; s.cumD += at*cd;
     }
@@ -166,9 +172,11 @@ __simt_callee__ __aicore__ inline void BwdSimtPixel(
 __simt_callee__ __aicore__ inline void MergeWarpPartials(
     __ubuf__ float *accUb, int slot, int laneId,
     float vx, float vy, float vc0, float vc1, float vc2,
-    float vo, float r, float g, float b, float d)
+    float vo, float r, float g, float b, float d,
+    float max_alpha, float grad_abs_x, float grad_abs_y,
+    bool calcAlphaMax, bool calcGradAbs)
 {
-    __ubuf__ float *cell = accUb + slot * NUM_GS_ATTRIBUTES;
+    __ubuf__ float *cell = accUb + slot * ACC_STRIDE;
     const float rMeanX = asc_reduce_add(vx);
     const float rMeanY = asc_reduce_add(vy);
     const float rConic0 = asc_reduce_add(vc0);
@@ -179,6 +187,9 @@ __simt_callee__ __aicore__ inline void MergeWarpPartials(
     const float rColG = asc_reduce_add(g);
     const float rColB = asc_reduce_add(b);
     const float rColD = asc_reduce_add(d);
+    float rMaxAlpha = 0.0f, rGradAbsX = 0.0f, rGradAbsY = 0.0f;
+    if (calcAlphaMax) { rMaxAlpha = asc_reduce_max(max_alpha); }
+    if (calcGradAbs) { rGradAbsX = asc_reduce_add(grad_abs_x); rGradAbsY = asc_reduce_add(grad_abs_y); }
     if (laneId < NUM_GS_ATTRIBUTES) {
         float acc = rMeanX;
         acc = (laneId == ATTR_MEAN_Y) ? rMeanY : acc;
@@ -191,6 +202,12 @@ __simt_callee__ __aicore__ inline void MergeWarpPartials(
         acc = (laneId == ATTR_COLOR_B) ? rColB : acc;
         acc = (laneId == ATTR_DEPTH) ? rColD : acc;
         asc_atomic_add(cell + laneId, acc);
+    } else if (laneId == ATTR_ALPHA_MAX) {
+        if (calcAlphaMax) { asc_atomic_max(cell + laneId, rMaxAlpha); }
+    } else if (laneId == ATTR_GRAD_ABS_X) {
+        if (calcGradAbs) { asc_atomic_add(cell + laneId, rGradAbsX); }
+    } else if (laneId == ATTR_GRAD_ABS_Y) {
+        if (calcGradAbs) { asc_atomic_add(cell + laneId, rGradAbsY); }
     }
 }
 
@@ -198,7 +215,8 @@ __simt_callee__ __aicore__ inline void MergeWarpPartials(
 // Combine the two pixels in their original order before the warp reduction.
 // Keep the first assignment separate to preserve signed-zero behavior.
 __simt_callee__ __aicore__ inline void AccumulatePixelGradient(
-    PixelState& partial, const PixelState& pixel, bool firstPixel)
+    PixelState& partial, const PixelState& pixel, bool firstPixel,
+    bool calcAlphaMax, bool calcGradAbs)
 {
     if (firstPixel) {
         partial.vx = pixel.vx;
@@ -211,6 +229,8 @@ __simt_callee__ __aicore__ inline void AccumulatePixelGradient(
         partial.g = pixel.g;
         partial.b = pixel.b;
         partial.d = pixel.d;
+        if (calcAlphaMax) { partial.max_alpha = pixel.max_alpha; }
+        if (calcGradAbs) { partial.grad_abs_x = pixel.grad_abs_x; partial.grad_abs_y = pixel.grad_abs_y; }
     } else {
         partial.vx += pixel.vx;
         partial.vy += pixel.vy;
@@ -222,13 +242,16 @@ __simt_callee__ __aicore__ inline void AccumulatePixelGradient(
         partial.g += pixel.g;
         partial.b += pixel.b;
         partial.d += pixel.d;
+        if (calcAlphaMax && pixel.max_alpha > partial.max_alpha) { partial.max_alpha = pixel.max_alpha; }
+        if (calcGradAbs) { partial.grad_abs_x += pixel.grad_abs_x; partial.grad_abs_y += pixel.grad_abs_y; }
     }
 }
 
 // All warp votes stay outside the per-lane validity branches.
 template<bool HasBg>
 __simt_callee__ __aicore__ inline bool ComputePixelGradients(
-    PixelState* pixels, int t, __ubuf__ float* gsAttrBatchUb, PixelState& partial)
+    PixelState* pixels, int t, __ubuf__ float* gsAttrBatchUb, PixelState& partial,
+    bool calcAlphaMax, bool calcGradAbs)
 {
     bool contributed = false;
     const int row = t * GS_ATTR_STRIDE;
@@ -237,9 +260,10 @@ __simt_callee__ __aicore__ inline bool ComputePixelGradients(
         auto& pixel = pixels[p];
         pixel.valid = t <= pixel.lastRel;
         if (pixel.valid) {
-            BWD_PIX_CALL(pixel, pixel.px, pixel.py, pixel.vr, pixel.vg, pixel.vb, pixel.vd, row, gsAttrBatchUb);
+            BWD_PIX_CALL(pixel, pixel.px, pixel.py, pixel.vr, pixel.vg, pixel.vb, pixel.vd, row,
+                         gsAttrBatchUb, calcAlphaMax, calcGradAbs);
             if (pixel.valid) {
-                AccumulatePixelGradient(partial, pixel, p == 0);
+                AccumulatePixelGradient(partial, pixel, p == 0, calcAlphaMax, calcGradAbs);
             }
         }
         // The short-circuit condition is uniform across the warp.
@@ -253,7 +277,7 @@ template<int Threads>
 __simt_callee__ __aicore__ inline void ClearBatchAccumulator(
     __ubuf__ float* accUb, int batchSize, int tid)
 {
-    for (int i = tid; i < batchSize * NUM_GS_ATTRIBUTES; i += Threads) {
+    for (int i = tid; i < batchSize * ACC_STRIDE; i += Threads) {
         accUb[i] = 0.0f;
     }
     asc_threadfence_block();
@@ -264,20 +288,28 @@ __simt_callee__ __aicore__ inline void ClearBatchAccumulator(
 // lanes 0..9 issue one atomic each, and entirely zero slots are skipped.
 __simt_callee__ __aicore__ inline void ScatterGradient(
     __gm__ float* vGsGm, __ubuf__ float* accUb, __ubuf__ int64_t* gsIdsBatchUb,
-    int batchSize, int lane, int warp)
+    int batchSize, int lane, int warp,
+    __gm__ float* alphaMaxGm, __gm__ float* gradAbsGm, int nGauss,
+    bool calcAlphaMax, bool calcGradAbs)
 {
     for (int s = warp; s < batchSize; s += VF_WARPS) {
         float val = 0.0f;
         bool nonzero = false;
-        if (lane < NUM_GS_ATTRIBUTES) {
-            val = accUb[s * NUM_GS_ATTRIBUTES + lane];
+        if (lane < ACC_STRIDE) {
+            val = accUb[s * ACC_STRIDE + lane];
             nonzero = (val != 0.0f);
         }
         if (asc_any(static_cast<int>(nonzero))) {
+            const uint64_t gid = static_cast<uint64_t>(gsIdsBatchUb[batchSize - 1 - s]);
             if (lane < NUM_GS_ATTRIBUTES) {
-                uint64_t rowAddr =
-                    static_cast<uint64_t>(gsIdsBatchUb[batchSize - 1 - s]) * NUM_GS_ATTRIBUTES;
+                uint64_t rowAddr = gid * NUM_GS_ATTRIBUTES;
                 asc_atomic_add(vGsGm + rowAddr + lane, val);
+            } else if (lane == ATTR_ALPHA_MAX) {
+                if (calcAlphaMax) { asc_atomic_max(alphaMaxGm + gid, val); }
+            } else if (lane == ATTR_GRAD_ABS_X) {
+                if (calcGradAbs) { asc_atomic_add(gradAbsGm + gid, val); }
+            } else if (lane == ATTR_GRAD_ABS_Y) {
+                if (calcGradAbs) { asc_atomic_add(gradAbsGm + nGauss + gid, val); }
             }
         }
     }
@@ -295,13 +327,15 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) inline void BwdSimtCompute(
     __ubuf__ float *cumsumBufUb, __ubuf__ int32_t *lastIdsUb,
     __ubuf__ int64_t *scalarParamsUb, __ubuf__ int64_t *gsIdsBatchUb,
     __ubuf__ float *accUb,
-    __gm__ float *vGsGm,
-    __ubuf__ float *bgColorUb, __ubuf__ float *tFinalUb)
+    __gm__ float *vGsGm, __gm__ float *alphaMaxGm, __gm__ float *gradAbsGm,
+    __ubuf__ float *bgColorUb, __ubuf__ float *tFinalUb,
+    bool calcAlphaMax, bool calcGradAbs)
 {
     const int tid = static_cast<int>(AscendC::Simt::GetThreadIdx());
     const int lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
     const int64_t batchStart = scalarParamsUb[SCALAR_BATCH_START];
     const int batchSize = static_cast<int>(scalarParamsUb[SCALAR_BATCH_SIZE]);
+    const int nGauss = static_cast<int>(scalarParamsUb[SCALAR_NGAUSS]);
     const bool firstBatch = scalarParamsUb[SCALAR_FIRST_BATCH] != 0;
     PixelState pixels[PIXEL_PER_THREAD];
 #pragma unroll 2
@@ -323,15 +357,18 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) inline void BwdSimtCompute(
     ClearBatchAccumulator<Threads>(accUb, batchSize, tid);
     for (int t = batchSize - 1; t >= 0; --t) {
         PixelState partial = {};
-        if (ComputePixelGradients<HasBg>(pixels, t, gsAttrBatchUb, partial)) {
+        if (ComputePixelGradients<HasBg>(pixels, t, gsAttrBatchUb, partial, calcAlphaMax, calcGradAbs)) {
             MergeWarpPartials(accUb, batchSize - 1 - t, lane,
                               partial.vx, partial.vy, partial.vc0, partial.vc1, partial.vc2,
-                              partial.vo, partial.r, partial.g, partial.b, partial.d);
+                              partial.vo, partial.r, partial.g, partial.b, partial.d,
+                              partial.max_alpha, partial.grad_abs_x, partial.grad_abs_y,
+                              calcAlphaMax, calcGradAbs);
         }
     }
     asc_threadfence_block();
     asc_syncthreads(); // UB atomics complete before the GM scatter.
-    ScatterGradient(vGsGm, accUb, gsIdsBatchUb, batchSize, lane, warp);
+    ScatterGradient(vGsGm, accUb, gsIdsBatchUb, batchSize, lane, warp,
+                    alphaMaxGm, gradAbsGm, nGauss, calcAlphaMax, calcGradAbs);
 #pragma unroll 2
     for (int p = 0; p < PIXEL_PER_THREAD; ++p) {
         WriteBackPixel(pixels[p], tid + p * Threads, lastCumsumUb, errorUb, cumsumBufUb);

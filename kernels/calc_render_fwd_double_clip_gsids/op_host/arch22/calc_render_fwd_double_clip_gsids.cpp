@@ -18,19 +18,40 @@ constexpr int32_t NPIXEL_DIM = 2;
 namespace optiling {
 static ge::graphStatus TilingFunc(gert::TilingContext* context)
 {
-    auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    if (context == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
 
-    const gert::StorageShape* depthsShape = context->GetInputShape(0);
+    auto platformInfo = context->GetPlatformInfo();
+    if (platformInfo == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
+
+    const gert::StorageShape* gsShape = context->GetInputShape(0);
     const gert::StorageShape* tileCoordsShape = context->GetInputShape(1);
-    
-    CalcRenderFwdDoubleClipGsidsTilingData tiling;
-    tiling.set_nPixel(tileCoordsShape->GetStorageShape().GetDim(NPIXEL_DIM));
-    tiling.set_tileNum(tileCoordsShape->GetStorageShape().GetDim(0));
-    tiling.set_nGauss(depthsShape->GetStorageShape().GetDim(0));
+    if (gsShape == nullptr || tileCoordsShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const auto& tileCoordsStorage = tileCoordsShape->GetStorageShape();
+    const auto& gsStorage = gsShape->GetStorageShape();
+    if (tileCoordsStorage.GetDimNum() != 3U || gsStorage.GetDimNum() != 2U ||
+        tileCoordsStorage.GetDim(1) != 2 || gsStorage.GetDim(1) != 10) {
+        return ge::GRAPH_FAILED;
+    }
 
+    CalcRenderFwdDoubleClipGsidsTilingData tiling;
+    tiling.set_nPixel(tileCoordsStorage.GetDim(NPIXEL_DIM));
+    tiling.set_tileNum(tileCoordsStorage.GetDim(0));
+    tiling.set_nGauss(gsStorage.GetDim(0));
+
+    auto rawTilingData = context->GetRawTilingData();
+    if (rawTilingData == nullptr || rawTilingData->GetData() == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
     context->SetBlockDim(ascendcPlatform.GetCoreNumAiv());
-    tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
-    context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
+    tiling.SaveToBuffer(rawTilingData->GetData(), rawTilingData->GetCapacity());
+    rawTilingData->SetDataSize(tiling.GetDataSize());
     auto workspaces = context->GetWorkspaceSizes(1);
     if (workspaces != nullptr) {
         workspaces[0] = 0;

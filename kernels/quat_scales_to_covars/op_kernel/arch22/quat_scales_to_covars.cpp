@@ -46,6 +46,7 @@ constexpr float ZERO_FLOAT_VALUE = 0.0f;
 constexpr float ONE_FLOAT_VALUE = 1.0f;
 constexpr float TWO_FLOAT_VALUE = 2.0f;
 constexpr float ROTMAT_COEFF = -2.0f;
+constexpr float NORM_EPS_FLOAT = 1e-12f; // guard zero-norm quats (gsplat F.normalize parity)
 
 class QuatScalesToCovars {
 public:
@@ -111,6 +112,9 @@ public:
         for (int32_t batchIndex = 0; batchIndex < batchSizeNum; batchIndex++) {
             for (int32_t taskLoopIndex = 0; taskLoopIndex < taskLoop; taskLoopIndex++) {
                 ComputingTaskNum(taskLoopIndex);
+                if (taskNumReal == 0U) {
+                    continue;
+                }
                 CopyIn(batchIndex, taskLoopIndex);
                 NormalizeQuats();
                 Quat2Rotmat();
@@ -131,6 +135,15 @@ public:
         } else {
             taskNumPerCurLoop = taskNumPerLoop;
         }
+        // The host pads the task count to FLOAT_ALIGN_NUM, so the last loop must
+        // never read/write past gaussianNum (issue #67).
+        uint32_t globalStart = taskStartIndex + static_cast<uint32_t>(taskLoopIndex) * taskNumPerLoop;
+        if (globalStart >= gaussianNum) {
+            taskNumReal = 0U;
+        } else {
+            uint32_t remain = gaussianNum - globalStart;
+            taskNumReal = (remain < taskNumPerCurLoop) ? remain : taskNumPerCurLoop;
+        }
     }
 
     __aicore__ inline void CopyIn(int32_t batchIndex, int32_t taskLoopIndex)
@@ -142,15 +155,34 @@ public:
         set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
 
-        for (int32_t i = 0; i < QUAT_TAIL_DIM; i++) {
-            DataCopy(QuatTensor[baseCopyinLength * i], \
-                     quatGM[batchCopyinIndex * QUAT_TAIL_DIM + i * gaussianNum + taskCopyinIndex], \
-                     baseCopyinLength);
-        }
-        for (int32_t i = 0; i < SCALES_TAIL_DIM; i++) {
-            DataCopy(ScalesTensor[baseCopyinLength * i], \
-                     scalesGM[batchCopyinIndex * SCALES_TAIL_DIM + i * gaussianNum + taskCopyinIndex], \
-                     baseCopyinLength);
+        if (taskNumReal == taskNumPerCurLoop) {
+            for (int32_t i = 0; i < QUAT_TAIL_DIM; i++) {
+                DataCopy(QuatTensor[baseCopyinLength * i],
+                         quatGM[batchCopyinIndex * QUAT_TAIL_DIM + i * gaussianNum + taskCopyinIndex],
+                         baseCopyinLength);
+            }
+            for (int32_t i = 0; i < SCALES_TAIL_DIM; i++) {
+                DataCopy(ScalesTensor[baseCopyinLength * i],
+                         scalesGM[batchCopyinIndex * SCALES_TAIL_DIM + i * gaussianNum + taskCopyinIndex],
+                         baseCopyinLength);
+            }
+        } else {
+            // Tail loop: read only the real gaussians (never past GM) and zero-fill
+            // the padded lanes so the compute stage stays finite.
+            uint32_t padLen = taskNumPerCurLoop - taskNumReal;
+            DataCopyExtParams copyParams = {1, static_cast<uint32_t>(taskNumReal * FLOAT_SIZE), 0, 0, 0};
+            // isPad=true makes DataCopyPad zero-fill the padded lanes in UB.
+            DataCopyPadExtParams<float> padParams = {true, 0, static_cast<uint8_t>(padLen), ZERO_FLOAT_VALUE};
+            for (int32_t i = 0; i < QUAT_TAIL_DIM; i++) {
+                DataCopyPad(QuatTensor[baseCopyinLength * i],
+                            quatGM[batchCopyinIndex * QUAT_TAIL_DIM + i * gaussianNum + taskCopyinIndex], copyParams,
+                            padParams);
+            }
+            for (int32_t i = 0; i < SCALES_TAIL_DIM; i++) {
+                DataCopyPad(ScalesTensor[baseCopyinLength * i],
+                            scalesGM[batchCopyinIndex * SCALES_TAIL_DIM + i * gaussianNum + taskCopyinIndex],
+                            copyParams, padParams);
+            }
         }
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -164,6 +196,9 @@ public:
             ComputeTensor[taskNumPerCurLoop * COMPUTE_OFFSET_3], taskNumPerCurLoop);
         Add(ComputeTensor, ComputeTensor, ComputeTensor[taskNumPerCurLoop * COMPUTE_OFFSET_2], taskNumPerCurLoop);
         Sqrt(ComputeTensor[taskNumPerCurLoop], ComputeTensor, taskNumPerCurLoop);
+        // Zero-norm quaternions must not produce Inf/NaN (gsplat F.normalize(eps)
+        // parity: 0 / eps -> 0, rotation matrix degenerates to identity).
+        Adds(ComputeTensor[taskNumPerCurLoop], ComputeTensor[taskNumPerCurLoop], NORM_EPS_FLOAT, taskNumPerCurLoop);
 
         Div(QuatTensor, QuatTensor, ComputeTensor[taskNumPerCurLoop], taskNumPerCurLoop);
         Div(QuatTensor[taskNumPerCurLoop], QuatTensor[taskNumPerCurLoop], \
@@ -313,28 +348,19 @@ public:
 
     __aicore__ inline void CopyOutTailCore(int32_t batchIndex, int32_t taskLoopIndex)
     {
-        int32_t taskNumPerTailCore = taskNumPerCurLoop - tailNum;
         uint64_t taskCopyoutIndex = (taskStartIndex + taskLoopIndex * taskNumPerLoop);
         uint64_t batchCopyoutIndex = batchIndex * gaussianNum;
-
-        Duplicate(ComputeTensor, ONE_FLOAT_VALUE, taskNumPerCurLoop);
-        for (int32_t i = 0; i < tailNum; i++) {
-            ComputeTensor.SetValue(taskNumPerTailCore + i, ZERO_FLOAT_VALUE);
-        }
-        for (int32_t i = 0; i < COVARS_TAIL_DIM; i++) {
-            Mul(CovarsTensor[taskNumPerCurLoop * i], CovarsTensor[taskNumPerCurLoop * i], \
-                ComputeTensor, taskNumPerCurLoop);
-        }
+        DataCopyExtParams copyParams = {1, static_cast<uint32_t>(taskNumReal * FLOAT_SIZE), 0, 0, 0};
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        SetAtomicAdd<float>();
         for (int32_t i = 0; i < COVARS_TAIL_DIM; i++) {
-            DataCopy(covarsGM[(batchCopyoutIndex * COVARS_TAIL_DIM + taskCopyoutIndex) + gaussianNum * i], \
-                     CovarsTensor[taskNumPerCurLoop * i], taskNumPerCurLoop);
+            // Write exactly the real gaussians; the padded lanes are not written, so
+            // they cannot spill into the neighbouring row (row stride = gaussianNum).
+            DataCopyPad(covarsGM[(batchCopyoutIndex * COVARS_TAIL_DIM + taskCopyoutIndex) + gaussianNum * i],
+                        CovarsTensor[taskNumPerCurLoop * i], copyParams);
         }
         set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        SetAtomicNone();
     }
 
 private:
@@ -350,6 +376,7 @@ private:
     uint32_t numScore, numLcore, blockDim;
     uint64_t blockIndex, ubTotalSize, bnSize, bcSize, bcnSize;
     uint32_t taskNumPerLoop, taskNumPerCurLoop, taskNumPerCore, taskStartIndex, taskLoop;
+    uint32_t taskNumReal; // real (non-padded) gaussians handled by the current loop
 };
 
 extern "C" __global__ __aicore__ void quat_scales_to_covars(GM_ADDR quat, GM_ADDR scales, \

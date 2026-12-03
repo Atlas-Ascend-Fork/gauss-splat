@@ -62,7 +62,7 @@ def _invalid_mask(numpy_data: dict, sh0: np.ndarray, sh_n: np.ndarray) -> np.nda
 
 
 def _write_ply_header(handle, num_points: int, numpy_data: dict,
-                      sh0: np.ndarray, sh_n: np.ndarray, colors: Tensor) -> None:
+                      sh0: np.ndarray, sh_n: np.ndarray, colors: np.ndarray) -> None:
     handle.write(b"ply\n")
     handle.write(b"format binary_little_endian 1.0\n")
     handle.write(f"element vertex {num_points}\n".encode())
@@ -115,13 +115,12 @@ def _write_vertex(handle, index: int, numpy_data: dict, sh0: np.ndarray,
 
 
 def _write_ply(path: str, numpy_data: dict, sh0: np.ndarray,
-               sh_n: np.ndarray, colors: Tensor) -> None:
+               sh_n: np.ndarray, colors: np.ndarray) -> None:
     num_points = numpy_data["means"].shape[0]
-    color_values = None if colors is None else colors.detach().cpu().numpy()
     with open(path, "wb") as handle:
         _write_ply_header(handle, num_points, numpy_data, sh0, sh_n, colors)
         for i in range(num_points):
-            _write_vertex(handle, i, numpy_data, sh0, sh_n, color_values)
+            _write_vertex(handle, i, numpy_data, sh0, sh_n, colors)
 
 
 def save_ply(splats: torch.nn.ParameterDict, path: str, colors: torch.Tensor = None,
@@ -139,6 +138,11 @@ def save_ply(splats: torch.nn.ParameterDict, path: str, colors: torch.Tensor = N
     num_points = numpy_data["means"].shape[0]
     sh0, sh_n = _split_sh_coeffs(numpy_data["sh"], num_points)
     invalid_mask = _invalid_mask(numpy_data, sh0, sh_n)
+    color_values = None
+    if colors is not None:
+        color_values = colors.detach().cpu().numpy()
+        invalid_mask |= ~np.isfinite(color_values).all(axis=1)
+        color_values = color_values[~invalid_mask]
 
     # Only point-level parameters are indexed by gaussian count and need masking;
     # any global parameters must be kept as-is.
@@ -148,4 +152,4 @@ def save_ply(splats: torch.nn.ParameterDict, path: str, colors: torch.Tensor = N
     sh0 = sh0[~invalid_mask]
     sh_n = sh_n[~invalid_mask]
 
-    _write_ply(path, numpy_data, sh0, sh_n, colors)
+    _write_ply(path, numpy_data, sh0, sh_n, color_values)

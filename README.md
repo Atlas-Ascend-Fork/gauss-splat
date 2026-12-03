@@ -79,7 +79,10 @@ bash build.sh --python=3.12
 
 </details>
 
-> **数据解析依赖**：训练样例使用 `pycolmap>=3.12.6,<5` 和 `numpy>=1.26.0`。若没有适配当前 Python 版本和 CPU 架构的 pycolmap wheel，请参考[官方源码安装说明](https://github.com/colmap/colmap/tree/main/python)。
+> **数据解析依赖**：训练样例使用 `pycolmap>=3.12.6,<5` 和 `numpy>=1.26.0`。
+>
+> - **x86_64**：`python -m pip install -r examples/requirements.txt` 会自动安装 PyPI wheel，无需额外操作。
+> - **Linux aarch64（Atlas A3 等）**：PyPI 未提供 aarch64 wheel 且没有 sdist，requirements 会自动跳过该包。请参考[训练样例说明](examples/README.md)从源码编译安装 pycolmap（以 3.12.6 为例），完成后再运行 COLMAP 数据解析。
 
 Atlas A5 请在配套的 A5 CANN 环境中使用 `bash build.sh --python=3.12 --a5` 编译，并参考 [训练样例](examples/README.md)。
 
@@ -250,6 +253,8 @@ python -c "import torch, torch_npu, torchvision; from torchvision.ops import nms
 
 `examples/requirements.txt` 通过 `-r ../requirements-build.txt` 复用构建依赖及其版本约束，只额外声明样例所需的包。公共依赖只维护一次，pip 会复用已满足要求的安装。安装 requirements 不会编译 gauss-splat，仍需先完成上文的编译装包步骤。
 
+Linux aarch64 还需按上文“数据解析依赖”安装 pycolmap；否则依赖 `examples/datasets/colmap.py` 的训练脚本会在导入阶段报 `ModuleNotFoundError`，但其余依赖安装和 `pip check` 不受影响。
+
 constraints 只约束 Python 包，不检查 CANN/驱动版本，也不验证 wheel 来源，因此框架仍需先按上文安装。CPU torchvision 与原来的普通 PyPI 构建不能混用；遇到 `operator torchvision::nms does not exist` 时，可为第一条命令增加 `--force-reinstall` 后重新自检。
 
 `examples/requirements.txt` 已包含数据解析、图像和评估依赖；`examples/gsplat` 随仓库提供，无需再安装同名 pip 包。请在已激活的可写虚拟环境中使用 `python -m pip`，使安装和运行使用同一个解释器。
@@ -265,6 +270,8 @@ python -B -m unittest discover -s "$REPO/tests/host" -p 'test_*.py' -v
 ```
 
 `tests/ops/` 中的用例也可单独运行，例如 `python "$REPO/tests/ops/test_calc_render_fwd.py"`；该目录下的 `perf_benchmark_rasterization.py` 为性能测试脚本，不属于用例。
+
+`tests/ops/test_calc_render_bg_color.py` 与 `tests/ops/test_color_exposure.py` 为 A5 专属用例，会按 `gauss_splat.gsplat_c.use_arch35` 自动跳过；在 A2/A3 上显示为 skipped。
 
 ### C++ 算子测试
 

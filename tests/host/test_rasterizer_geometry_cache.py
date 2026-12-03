@@ -27,6 +27,10 @@ except Exception:  # pragma: no cover - 无 CANN/扩展时降级
         return None
 
 
+def _inv4x4_impl(mat):
+    return np.linalg.inv(mat)
+
+
 class Array:
     def __init__(self, values, device="cpu"):
         self.values = np.asarray(values)
@@ -77,6 +81,7 @@ def load_rasterizer():
         "RastCtx": object, "math": math, "torch": fake_torch,
         # 模块级解析函数不在抽取范围内：优先注入真实实现，仅在扩展不可导入时降级。
         "_resolve_bg_color": _resolve_bg_color_impl,
+        "_inv4x4": _inv4x4_impl,
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     return namespace["Rasterizer"]()

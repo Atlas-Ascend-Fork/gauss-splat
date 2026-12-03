@@ -7,11 +7,19 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root directory of the software repository for the full text of the License.
 
+import unittest
 from collections import namedtuple
 
 import torch
 import torch_npu
 from torch_npu.testing.testcase import TestCase, run_tests
+
+from gauss_splat import gsplat_c
+
+if not getattr(gsplat_c, "use_arch35", False):
+    if __name__ == "__main__":
+        raise SystemExit(0)
+    raise unittest.SkipTest("A5 only")
 
 from gauss_splat.gsplat_c import color_exposure_bwd, color_exposure_fwd
 from gauss_splat.ops.color_exposure import color_exposure

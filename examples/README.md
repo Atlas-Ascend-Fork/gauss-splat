@@ -22,6 +22,36 @@ cd examples
 
 数据解析使用官方 `pycolmap>=3.12.6,<5` 的 `Reconstruction` API；原 rmbrualla fork 的 `SceneManager` 不再作为依赖。COLMAP 命令行版本与 Python 包版本不同，详见根目录 README。
 
+Linux aarch64 没有可用的 PyPI wheel，`examples/requirements.txt` 会跳过 `pycolmap`，不影响其余依赖安装。使用 COLMAP 数据训练前，请从源码编译安装 pycolmap；以下以 pycolmap 3.12.6 为例。
+
+若此前用 pip 装过 pycolmap，请先执行 `python -m pip uninstall -y pycolmap`，避免旧包残留导致 import 到错误版本。
+
+### Linux aarch64 源码编译安装 pycolmap（以 3.12.6 为例）
+
+先编译并安装 COLMAP 3.12.6 本体，再构建 pycolmap：
+
+```bash
+sudo apt-get install -y git cmake ninja-build build-essential pkg-config \
+  libboost-all-dev libeigen3-dev libfreeimage-dev libmetis-dev \
+  libgoogle-glog-dev libgflags-dev libsqlite3-dev libceres-dev \
+  libsuitesparse-dev libopenblas-dev libglew-dev libgl1-mesa-dev
+
+git clone --branch 3.12.6 --depth 1 https://github.com/colmap/colmap.git
+cmake -S colmap -B colmap/build -GNinja -DCMAKE_BUILD_TYPE=Release \
+  -DGUI_ENABLED=OFF -DOPENGL_ENABLED=OFF -DCUDA_ENABLED=OFF \
+  -DCGAL_ENABLED=OFF -DLSD_ENABLED=OFF -DTESTS_ENABLED=OFF \
+  -DDOWNLOAD_ENABLED=OFF -DBLA_VENDOR=OpenBLAS
+cmake --build colmap/build -j"$(nproc)"
+sudo cmake --install colmap/build
+
+cd colmap
+python -m pip install .
+```
+
+说明：Ubuntu 的 `libmkl-full-dev` 是 x86 专用，aarch64 上改用 `libopenblas-dev` 加 `-DBLA_VENDOR=OpenBLAS`；关闭 GUI/CUDA/CGAL 不影响 `Reconstruction`。默认构建隔离会自动安装 `scikit-build-core`、`pybind11`、`pybind11_stubgen`、`ruff` 等构建依赖；若离线，先手动安装这些包并加 `--no-build-isolation`。
+
+示例固定使用 pycolmap 3.12.6；如需其他 3.x/4.x 版本，请替换 `git clone --branch` 的 tag，并确认 `Reconstruction` API 兼容。未安装 pycolmap 时，导入 `datasets.colmap`（以及依赖它的训练脚本）会直接报 `ModuleNotFoundError: No module named 'pycolmap'`，因此运行本目录样例前需先完成上述安装。
+
 ## 数据与运行
 
 在 `examples` 目录执行：

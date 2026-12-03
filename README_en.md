@@ -79,7 +79,10 @@ bash build.sh --python=3.12
 
 </details>
 
-> **Data parsing dependencies**: Training examples require `pycolmap>=3.12.6,<5` and `numpy>=1.26.0`. If no pycolmap wheel matches your Python version and CPU architecture, follow the [source installation instructions](https://github.com/colmap/colmap/tree/main/python).
+> **Data parsing dependency**: Training examples use `pycolmap>=3.12.6,<5` and `numpy>=1.26.0`.
+>
+> - **x86_64**: `python -m pip install -r examples/requirements.txt` installs the PyPI wheel automatically.
+> - **Linux aarch64 (Atlas A3, etc.)**: PyPI publishes no aarch64 wheel or sdist, so the requirements file skips it. Build and install pycolmap from source as described in the [training example](examples/README.md) (using 3.12.6 as the example version), then run COLMAP data parsing.
 
 For Atlas A5, build in a matching A5 CANN environment with `bash build.sh --python=3.12 --a5`. See the [training example](examples/README.md).
 
@@ -244,6 +247,8 @@ python -c "import torch, torch_npu, torchvision; from torchvision.ops import nms
 
 `examples/requirements.txt` includes `../requirements-build.txt` via `-r`, reusing its build dependencies and version constraints, and lists only additional example packages. Common dependencies are maintained once; pip reuses installed packages that satisfy the requirements. Installing requirements does not compile gauss-splat, so complete the build and package installation above first.
 
+On Linux aarch64, also install pycolmap as described in “Data parsing dependency”; otherwise training scripts that import `examples/datasets/colmap.py` fail at import with `ModuleNotFoundError`, while the remaining dependencies and `pip check` are unaffected.
+
 Constraints cover Python packages, not CANN/driver versions or wheel provenance, so install the framework as instructed above first. The CPU torchvision build is not interchangeable with the original plain PyPI build. For `operator torchvision::nms does not exist`, add `--force-reinstall` to the first command and rerun the checks.
 
 `examples/requirements.txt` includes data, image, and evaluation dependencies. `examples/gsplat` is vendored in the repository; no separate package with that name is needed. Use `python -m pip` inside an activated, writable environment so installation and execution use the same interpreter.
@@ -259,6 +264,8 @@ python -B -m unittest discover -s "$REPO/tests/host" -p 'test_*.py' -v
 ```
 
 The cases in `tests/ops/` can also be run individually, for example `python "$REPO/tests/ops/test_calc_render_fwd.py"`; `perf_benchmark_rasterization.py` in that directory is a performance benchmark script, not a test case.
+
+`tests/ops/test_calc_render_bg_color.py` and `tests/ops/test_color_exposure.py` are A5-only cases and are skipped automatically based on `gauss_splat.gsplat_c.use_arch35`; they show as skipped on A2/A3.
 
 ### C++ Operator Tests
 

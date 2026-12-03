@@ -7,7 +7,9 @@
 torchvision
 
 # Official COLMAP bindings; Reconstruction supports modern sparse models.
-pycolmap>=3.12.6,<5
+# PyPI only ships Linux x86_64 wheels and no sdist. Skip on Linux aarch64;
+# build it from source instead (see README.md).
+pycolmap>=3.12.6,<5; platform_machine != "aarch64"
 
 imageio[ffmpeg]
 scikit-learn

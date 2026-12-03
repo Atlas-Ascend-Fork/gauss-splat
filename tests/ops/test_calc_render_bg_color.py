@@ -20,6 +20,7 @@
 """
 
 import math
+import unittest
 from collections import namedtuple
 
 import numpy as np
@@ -30,6 +31,11 @@ from torch_npu.testing.testcase import TestCase, run_tests
 
 from gauss_splat import calc_render, get_render_schedule_cpp
 from gauss_splat import gsplat_c
+
+if not getattr(gsplat_c, "use_arch35", False):
+    if __name__ == "__main__":
+        raise SystemExit(0)
+    raise unittest.SkipTest("A5 (clip_lastids) only")
 
 
 torch.npu.set_device('npu:0')

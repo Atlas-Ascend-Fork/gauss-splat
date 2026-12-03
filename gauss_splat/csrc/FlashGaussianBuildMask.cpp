@@ -39,8 +39,7 @@ uint32_t GetBlockNum(int32_t deviceId)
     }
     int64_t coreNum = 0;
     const aclError ret = aclrtGetDeviceInfo(static_cast<uint32_t>(deviceId), ACL_DEV_ATTR_VECTOR_CORE_NUM, &coreNum);
-    const uint32_t blockNum =
-        (ret == ACL_SUCCESS && coreNum > 0) ? static_cast<uint32_t>(coreNum) : BLOCK_NUM_FALLBACK;
+    const uint32_t blockNum = (ret == ACL_SUCCESS && coreNum > 0) ? static_cast<uint32_t>(coreNum) : BLOCK_NUM_FALLBACK;
     cache.emplace(deviceId, blockNum);
     return blockNum;
 #else
@@ -48,11 +47,12 @@ uint32_t GetBlockNum(int32_t deviceId)
     return BLOCK_NUM;
 #endif
 }
-}  // namespace
+} // namespace
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> flash_gaussian_build_mask(
-    at::Tensor& means2d, at::Tensor& opacity, at::Tensor& conics, at::Tensor& covars2d, at::Tensor& depths,
-    at::Tensor& cnt, at::Tensor& tile_grid, double image_width, double image_height, int32_t tile_size)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+flash_gaussian_build_mask(at::Tensor &means2d, at::Tensor &opacity, at::Tensor &conics, at::Tensor &covars2d,
+                          at::Tensor &depths, at::Tensor &cnt, at::Tensor &tile_grid, double image_width,
+                          double image_height, int32_t tile_size, double bbox_mult)
 {
     TORCH_CHECK(torch_npu::utils::is_npu(means2d), "means2d must be NPU tensor");
     TORCH_CHECK(torch_npu::utils::is_npu(cnt), "cnt must be NPU tensor");
@@ -90,9 +90,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> flash_gaussian_build_
     at::Tensor gauss_index =
         at::empty({batch_size, camera_num, tile_num, gaussian_num}, opacity.options().dtype(at::kFloat));
 
-    EXEC_NPU_CMD(aclnnFlashGaussianBuildMask, means2d, opacity, conics, covars2d, depths, cnt, tile_grid, gather_mask, image_width,
-                 image_height, tile_size, tile_sum, tile_depths, gauss_index);
-    
+    EXEC_NPU_CMD(aclnnFlashGaussianBuildMask, means2d, opacity, conics, covars2d, depths, cnt, tile_grid, gather_mask,
+                 image_width, image_height, tile_size, bbox_mult, tile_sum, tile_depths, gauss_index);
+
     at::Tensor tile_offset = at::cumsum(tile_sum, 2, at::kInt);
     return std::tie(tile_sum, tile_offset, tile_depths, gauss_index);
 }

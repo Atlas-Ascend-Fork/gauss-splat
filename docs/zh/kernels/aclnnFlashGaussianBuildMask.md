@@ -32,7 +32,7 @@ $$
 tile\_depths[b,c,t,0:tile\_sum] = depths[b,c,g] \big|_{g \in gauss\_index[b,c,t]}
 $$
 
-其中 $valid\_mask$ 由三级过滤确定：先按 tile 的 Y 轴范围预过滤，再做包围盒粗过滤，最后做中心点/Tile 相交与椭圆相交精过滤。
+其中 $valid\_mask$ 由三级过滤确定：先按 tile 的 Y 轴范围预过滤，再做包围盒粗过滤，最后做中心点/Tile 相交与椭圆相交精过滤。椭圆精过滤的判别阈值由属性 bbox_mult 缩放：$w2 = 2 \cdot bbox_mult \cdot ln(256 \cdot op)$，bbox_mult=1.0 为原始行为，bbox_mult<1.0 收紧椭圆覆盖范围（FastGS 紧凑盒裁剪）。
 
 掩码构建过程优化了后续渲染的并行计算效率。
 
@@ -53,6 +53,7 @@ aclnnStatus aclnnFlashGaussianBuildMaskGetWorkspaceSize(
     double           imageWidth,
     double           imageHeight,
     int64_t          tileSize,
+    double           bbox_mult,
     const aclTensor *tileSum,
     const aclTensor *tileDepths,
     const aclTensor *gaussIndex,
@@ -196,6 +197,16 @@ aclnnStatus aclnnFlashGaussianBuildMask(
       <td>-</td>
     </tr>
     <tr>
+      <td>bbox_mult</td>
+      <td>输入</td>
+      <td>FastGS紧凑盒裁剪乘数。</td>
+      <td>浮点数，缩放椭圆精过滤阈值 w2 = 2·bbox_mult·ln(256·opacity)；取值范围 (0.0, 1.0]，1.0 等价原始行为。</td>
+      <td>FLOAT</td>
+      <td>-</td>
+      <td>-</td>
+      <td>-</td>
+    </tr>
+    <tr>
       <td>tileSum</td>
       <td>输出</td>
       <td>每个tile内有效高斯球的数量总和。</td>
@@ -319,7 +330,7 @@ aclnnStatus aclnnFlashGaussianBuildMask(
 - means2d、opacity、conics、covars2d、depths 的通道维分别为 2、1、3、3、1，且其 batch_size、camera_num、gaussian_num 需与 cnt、gatherMask 保持一致。
 - tileGrid 的 shape 为 (numTile, 2)，numTile 需满足 numTile = ceil(image_height / tile_size) * ceil(image_width / tile_size)，取值范围 [1, 65536]。
 - gatherMask 的 shape 为 (block_num, 20, gaussian_num)，block_num 为调用侧按平台适配的工作区行数（A2 系列通常为 48，A5 系列为 56/64）。
-- 属性约束：image_width、image_height 取值范围 [1.0, 4294967295.0]；tile_size 为正整数。
+- 属性约束：image_width、image_height 取值范围 [1.0, 4294967295.0]；tile_size 为正整数；bbox_mult 取值范围 (0.0, 1.0]，1.0 为原始行为。
 - gaussian_num 的取值范围为 [0, 2^24 - 1]。
 - tileSize 通常为16，用于tile分区计算。
 

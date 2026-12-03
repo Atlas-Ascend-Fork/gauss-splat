@@ -108,25 +108,26 @@ constexpr uint32_t GATHER_NUM_SLOTS = 20;
 struct FlashGaussianBuildMaskTilingData {
     // ─── flat task-space multicore split (taskTotal = B·C·numTile,
     //      view-major continuous dispatch + long/short core balancing) ───
-    uint32_t taskTotal;         // 扁平任务总数 = batchSize·cameraNum·numTile（元素数/任务数）
-    uint32_t taskNumPerScore;   // 短核任务数 = taskTotal / blockDim（floor）
-    uint32_t taskNumPerLcore;   // 长核任务数 = taskNumPerScore + 1
-    uint32_t numScore;          // 短核数（核数）= blockDim − (taskTotal % blockDim)
-    uint32_t numLcore;          // 长核数（核数）= taskTotal % blockDim（余数核取长核）
-    uint32_t blockDim;          // 实际参与核数（核数；taskTotal < AIV 核数时收缩，≤ GetCoreNumAiv()）
+    uint32_t taskTotal;       // 扁平任务总数 = batchSize·cameraNum·numTile（元素数/任务数）
+    uint32_t taskNumPerScore; // 短核任务数 = taskTotal / blockDim（floor）
+    uint32_t taskNumPerLcore; // 长核任务数 = taskNumPerScore + 1
+    uint32_t numScore;        // 短核数（核数）= blockDim − (taskTotal % blockDim)
+    uint32_t numLcore;        // 长核数（核数）= taskTotal % blockDim（余数核取长核）
+    uint32_t blockDim;        // 实际参与核数（核数；taskTotal < AIV 核数时收缩，≤ GetCoreNumAiv()）
     // ─── scale parameters (GM layout & task decode; element counts) ───
-    uint32_t batchSize;         // B（means2d.shape[0]）
-    uint32_t cameraNum;         // C（means2d.shape[1]）
-    uint32_t numTile;           // tile 总数（tile_grid.shape[0]）；任务解码除数：bcIdx = task / numTile、tIdx = task % numTile
-    uint32_t gaussNum;          // N：高斯轴长度（跨输入末维一致；gather_mask 行长 = gaussNum）
+    uint32_t batchSize; // B（means2d.shape[0]）
+    uint32_t cameraNum; // C（means2d.shape[1]）
+    uint32_t numTile; // tile 总数（tile_grid.shape[0]）；任务解码除数：bcIdx = task / numTile、tIdx = task % numTile
+    uint32_t gaussNum; // N：高斯轴长度（跨输入末维一致；gather_mask 行长 = gaussNum）
     // ─── UB batching (element count) ───
-    uint32_t gaussNumPerLoop;   // 单核单批处理的高斯数（元素数）= UB 预算 / 单高斯槽位字节开销，向上对齐 64
+    uint32_t gaussNumPerLoop; // 单核单批处理的高斯数（元素数）= UB 预算 / 单高斯槽位字节开销，向上对齐 64
     // ─── attributes (fp32 pass-through, pixel domain) ───
-    float imageWidth;           // W（像素，Float 属性）
-    float imageHeight;          // H（像素，Float 属性）
-    float tileSize;             // ts（Int 属性读取后转 fp32 参与浮点边界运算）
+    float imageWidth;  // W（像素，Float 属性）
+    float imageHeight; // H（像素，Float 属性）
+    float tileSize;    // ts（Int 属性读取后转 fp32 参与浮点边界运算）
+    float bbox_mult2; // FastGS紧凑盒预乘系数（host 侧算好 2×bbox_mult；w2 = bbox_mult2·ln(256·op)，2.0 = 原行为）
     // ─── platform (check/log only) ───
-    uint64_t ubTotalSize;       // platform GetCoreMemSize(UB) 字节（A5 = 248KB 量级，kernel 不参与计算）
+    uint64_t ubTotalSize; // platform GetCoreMemSize(UB) 字节（A5 = 248KB 量级，kernel 不参与计算）
 };
 
 // ---------------------------------------------------------------------------
@@ -153,10 +154,10 @@ struct FlashGaussianBuildMaskTilingData {
 struct FlashGaussianBuildMaskEmptyTilingData {
     // ─── zero-fill task split (fillTotal = B·C·numTile int32 elements;
     //      B·C = 0 → fillTotal = 0, all cores early-exit) ───
-    uint32_t fillTotal;         // tile_sum 元素总数 = batchSize·cameraNum·numTile（元素数）
-    uint32_t fillNumPerScore;   // 短核填充元素数（元素数）= fillTotal / blockDim（floor）
-    uint32_t fillNumPerLcore;   // 长核填充元素数（元素数）= fillNumPerScore + 1
-    uint32_t numScore;          // 短核数（核数）
-    uint32_t numLcore;          // 长核数（核数）
-    uint32_t blockDim;          // 实际参与核数（核数；fillTotal=0 时置 1，唯一在环核空转早退）
+    uint32_t fillTotal;       // tile_sum 元素总数 = batchSize·cameraNum·numTile（元素数）
+    uint32_t fillNumPerScore; // 短核填充元素数（元素数）= fillTotal / blockDim（floor）
+    uint32_t fillNumPerLcore; // 长核填充元素数（元素数）= fillNumPerScore + 1
+    uint32_t numScore;        // 短核数（核数）
+    uint32_t numLcore;        // 长核数（核数）
+    uint32_t blockDim;        // 实际参与核数（核数；fillTotal=0 时置 1，唯一在环核空转早退）
 };

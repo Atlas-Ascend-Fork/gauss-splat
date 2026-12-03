@@ -32,7 +32,7 @@ $$
 tile\_depths[b,c,t,0:tile\_sum] = depths[b,c,g] \big|_{g \in gauss\_index[b,c,t]}
 $$
 
-where $valid\_mask$ is determined by three-level filtering: first pre-filter by the tile's Y-axis range, then coarse-filter by the bounding box, and finally fine-filter by center/tile intersection and ellipse intersection.
+where $valid\_mask$ is determined by three-level filtering: first pre-filter by the tile's Y-axis range, then coarse-filter by the bounding box, and finally fine-filter by center/tile intersection and ellipse intersection. The ellipse fine-filtering threshold is scaled by the bbox_mult attribute: $w2 = 2 \cdot bbox_mult \cdot ln(256 \cdot op)$; bbox_mult=1.0 keeps the original behavior, and bbox_mult<1.0 tightens the ellipse coverage (FastGS compact-box culling).
 
 The mask construction process optimizes the parallel computing efficiency of subsequent rendering.
 
@@ -53,6 +53,7 @@ aclnnStatus aclnnFlashGaussianBuildMaskGetWorkspaceSize(
     double           imageWidth,
     double           imageHeight,
     int64_t          tileSize,
+    double           bbox_mult,
     const aclTensor *tileSum,
     const aclTensor *tileDepths,
     const aclTensor *gaussIndex,
@@ -196,6 +197,16 @@ aclnnStatus aclnnFlashGaussianBuildMask(
       <td>-</td>
     </tr>
     <tr>
+      <td>bbox_mult</td>
+      <td>Input</td>
+      <td>FastGS compact-box culling multiplier.</td>
+      <td>Floating-point number, scales the ellipse fine-filtering threshold w2 = 2·bbox_mult·ln(256·opacity); range (0.0, 1.0], where 1.0 is equivalent to the original behavior.</td>
+      <td>FLOAT</td>
+      <td>-</td>
+      <td>-</td>
+      <td>-</td>
+    </tr>
+    <tr>
       <td>tileSum</td>
       <td>Output</td>
       <td>Total number of valid Gaussian spheres in each tile.</td>
@@ -319,7 +330,7 @@ aclnnStatus aclnnFlashGaussianBuildMask(
 - The channel dimensions of means2d, opacity, conics, covars2d, and depths are 2, 1, 3, 3, and 1 respectively, and their batch_size, camera_num, and gaussian_num must be consistent with cnt and gatherMask.
 - tileGrid has shape (numTile, 2), where numTile must satisfy numTile = ceil(image_height / tile_size) * ceil(image_width / tile_size), in the range [1, 65536].
 - gatherMask has shape (block_num, 20, gaussian_num), where block_num is the platform-adapted workspace row count on the caller side (typically 48 for the A2 series and 56/64 for the A5 series).
-- Attribute constraints: image_width and image_height are in the range [1.0, 4294967295.0]; tile_size is a positive integer.
+- Attribute constraints: image_width and image_height are in the range [1.0, 4294967295.0]; tile_size is a positive integer; bbox_mult is in the range (0.0, 1.0], where 1.0 is the original behavior.
 - gaussian_num is in the range [0, 2^24 - 1].
 - tileSize is typically 16, used for tile partition computation.
 

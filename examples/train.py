@@ -4,6 +4,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 import json
+import os
+import sys
+
 import tyro
 import torch
 import torch_npu
@@ -11,6 +14,18 @@ import torch_npu
 from gsplat.distributed import cli
 from rasterization.config import Config
 from rasterization.runner import Runner
+
+
+def _use_fastgs() -> bool:
+    """FastGS switch: `--fastgs` flag or `FASTGS=1` env.
+
+    The env var is the recommended form for multi-NPU runs: `cli()` spawns
+    child processes via torch.multiprocessing.spawn, which re-imports this
+    module in each child; env vars are inherited by children, argv is not.
+    """
+    if os.environ.get("FASTGS", "0").lower() in ("1", "true"):
+        return True
+    return "--fastgs" in sys.argv
 
 
 def migrate_legacy_splats(splats):
@@ -66,7 +81,13 @@ def _load_checkpoint_splats(cfg, runner):
 
 def main(local_rank: int, world_rank, world_size: int, cfg: Config):
 
-    runner = Runner(local_rank, world_rank, world_size, cfg)
+    # Select the runner from the config type itself (not the switch), so that
+    # mp.spawn children resolve correctly regardless of argv re-evaluation.
+    if cfg.__class__.__module__.startswith("fastgs_style"):
+        from fastgs_style.runner import FastGSRunner
+        runner = FastGSRunner(local_rank, world_rank, world_size, cfg)
+    else:
+        runner = Runner(local_rank, world_rank, world_size, cfg)
     torch_npu.npu.synchronize()
 
     # ===== [Profiling 修改] 开始：端到端耗时采集（对齐 cbs_MetaGaussianSplat） =====
@@ -153,13 +174,34 @@ def main(local_rank: int, world_rank, world_size: int, cfg: Config):
     # ===== [Profiling 修改] 结束 =====
 
 
+def _entry():
+    use_fastgs = _use_fastgs()
+    if "--fastgs" in sys.argv:
+        sys.argv.remove("--fastgs")  # switch flag is not a tyro arg
+    if use_fastgs:
+        from fastgs_style.config import FastGSConfig
+        cfg = tyro.cli(FastGSConfig)
+    else:
+        cfg = tyro.cli(Config)
+    cfg.adjust_steps(cfg.steps_scaler)
+
+    cli(main, cfg, verbose=True)
+
+
 if __name__ == "__main__":
     """
     Usage:
 
     ```bash
-    # Single NPU training
+    # Single NPU training (upstream pipeline)
     python -m train --data_dir data/360_v2/garden --result_dir results/garden
+    ```
+
+    ```bash
+    # FastGS pipeline (fastgs_style/ package): --fastgs flag or FASTGS=1 env.
+    # FASTGS=1 is the recommended form for multi-NPU (env survives spawn).
+    python -m train --fastgs --data_dir data/360_v2/garden --result_dir results/garden_fastgs
+    FASTGS=1 python -m train --data_dir data/360_v2/garden --result_dir results/garden_fastgs
     ```
 
     ```bash
@@ -170,7 +212,4 @@ if __name__ == "__main__":
     NOTE: E2E timing is always enabled and always printed after train/infer.
     """
 
-    cfg = tyro.cli(Config)
-    cfg.adjust_steps(cfg.steps_scaler)
-
-    cli(main, cfg, verbose=True)
+    _entry()

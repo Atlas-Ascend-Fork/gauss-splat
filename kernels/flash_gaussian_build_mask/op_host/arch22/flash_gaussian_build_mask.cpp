@@ -38,10 +38,10 @@ const uint32_t ALIGN_VALUE = 64;
 const uint32_t TASK_BUFFER_NUM = 20;
 const int32_t FLOAT_SIZE = 4;
 const float UB_RATIO = 0.85;
-}
+} // namespace
 
 namespace optiling {
-static ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext* context)
+static ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
 {
     FlashGaussianBuildMaskTilingData tiling;
     if (context == nullptr) {
@@ -56,10 +56,9 @@ static ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext* cont
     auto cntTensorPtr = context->GetInputTensor(CNT_PTR_INDEX);
     auto tilegridTensorPtr = context->GetInputTensor(TILE_GRID_PTR_INDEX);
     auto gatherMaskTensorPtr = context->GetInputTensor(GATHER_MASK_PTR_INDEX);
-    if (means2dTensorPtr == nullptr || opacityTensorPtr == nullptr || \
-        conicsTensorPtr == nullptr || covars2dTensorPtr == nullptr || \
-        depthsTensorPtr == nullptr || cntTensorPtr == nullptr || \
-        tilegridTensorPtr ==nullptr || gatherMaskTensorPtr == nullptr) {
+    if (means2dTensorPtr == nullptr || opacityTensorPtr == nullptr || conicsTensorPtr == nullptr ||
+        covars2dTensorPtr == nullptr || depthsTensorPtr == nullptr || cntTensorPtr == nullptr ||
+        tilegridTensorPtr == nullptr || gatherMaskTensorPtr == nullptr) {
         return ge::GRAPH_FAILED;
     }
 
@@ -71,10 +70,8 @@ static ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext* cont
     auto cntShape = context->GetInputShape(CNT_PTR_INDEX);
     auto tilegridShape = context->GetInputShape(TILE_GRID_PTR_INDEX);
     auto gatherMaskShape = context->GetInputShape(GATHER_MASK_PTR_INDEX);
-    if (means2dShape == nullptr || opacityShape == nullptr || \
-        conicsShape == nullptr || covars2dShape == nullptr || \
-        depthsShape == nullptr || cntShape == nullptr || \
-        tilegridShape == nullptr || gatherMaskShape == nullptr) {
+    if (means2dShape == nullptr || opacityShape == nullptr || conicsShape == nullptr || covars2dShape == nullptr ||
+        depthsShape == nullptr || cntShape == nullptr || tilegridShape == nullptr || gatherMaskShape == nullptr) {
         return ge::GRAPH_FAILED;
     }
 
@@ -145,27 +142,26 @@ static ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext* cont
 
     return ge::GRAPH_SUCCESS;
 }
-}
+} // namespace optiling
 
 
 namespace ge {
-static ge::graphStatus InferShape(gert::InferShapeContext* context)
+static ge::graphStatus InferShape(gert::InferShapeContext *context)
 {
     if (context == nullptr) {
         return ge::GRAPH_FAILED;
     }
 
-    const gert::Shape* means2dShape = context->GetInputShape(MEANS2D_PTR_INDEX);
-    const gert::Shape* cntShape = context->GetInputShape(CNT_PTR_INDEX);
-    const gert::Shape* opacityShape = context->GetInputShape(OPACITY_PTR_INDEX);
-    const gert::Shape* conicsShape = context->GetInputShape(CONICS_PTR_INDEX);
-    const gert::Shape* covars2dShape = context->GetInputShape(COVARS2D_PTR_INDEX);
-    const gert::Shape* depthsShape = context->GetInputShape(DEPTHS_PTR_INDEX);
-    const gert::Shape* tilegridShape = context->GetInputShape(TILE_GRID_PTR_INDEX);
-    const gert::Shape* gatherMaskShape = context->GetInputShape(GATHER_MASK_PTR_INDEX);
-    if (means2dShape == nullptr || cntShape == nullptr || opacityShape == nullptr \
-        || conicsShape == nullptr || covars2dShape == nullptr || depthsShape == nullptr \
-        || tilegridShape == nullptr || gatherMaskShape == nullptr) {
+    const gert::Shape *means2dShape = context->GetInputShape(MEANS2D_PTR_INDEX);
+    const gert::Shape *cntShape = context->GetInputShape(CNT_PTR_INDEX);
+    const gert::Shape *opacityShape = context->GetInputShape(OPACITY_PTR_INDEX);
+    const gert::Shape *conicsShape = context->GetInputShape(CONICS_PTR_INDEX);
+    const gert::Shape *covars2dShape = context->GetInputShape(COVARS2D_PTR_INDEX);
+    const gert::Shape *depthsShape = context->GetInputShape(DEPTHS_PTR_INDEX);
+    const gert::Shape *tilegridShape = context->GetInputShape(TILE_GRID_PTR_INDEX);
+    const gert::Shape *gatherMaskShape = context->GetInputShape(GATHER_MASK_PTR_INDEX);
+    if (means2dShape == nullptr || cntShape == nullptr || opacityShape == nullptr || conicsShape == nullptr ||
+        covars2dShape == nullptr || depthsShape == nullptr || tilegridShape == nullptr || gatherMaskShape == nullptr) {
         return ge::GRAPH_FAILED;
     }
     return GRAPH_SUCCESS;
@@ -177,13 +173,13 @@ static ge::graphStatus InferDataType(gert::InferDataTypeContext *context)
     context->SetOutputDataType(0, inputDataType);
     return ge::GRAPH_SUCCESS;
 }
-}
+} // namespace ge
 
 
 namespace ops {
 class FlashGaussianBuildMask : public OpDef {
 public:
-    explicit FlashGaussianBuildMask(const char* name) : OpDef(name)
+    explicit FlashGaussianBuildMask(const char *name) : OpDef(name)
     {
         this->Input("means2d")
             .ParamType(OPTIONAL)
@@ -243,14 +239,14 @@ public:
         this->Attr("image_width").Float();
         this->Attr("image_height").Float();
         this->Attr("tile_size").Int();
+        this->Attr("bbox_mult").Float();
         this->SetInferShape(ge::InferShape).SetInferDataType(ge::InferDataType);
 
-        this->AICore()
-            .SetTiling(optiling::TilingForFlashGaussianBuildMask);
+        this->AICore().SetTiling(optiling::TilingForFlashGaussianBuildMask);
         this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend910_93");
     }
 };
 
 OP_ADD(FlashGaussianBuildMask);
-}
+} // namespace ops

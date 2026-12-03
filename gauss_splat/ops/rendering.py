@@ -57,6 +57,20 @@ class ConfigData(NamedTuple):
     bg_color: Optional[Tensor] = None    # 背景色
     alpha_max_enable: bool = False           # 是否计算Per-Gaussian 最大α_T
     grad_abs_enable: bool = False            # 是否计算绝对值梯度
+    bbox_mult: float = 1.0               # FastGS紧凑盒乘数：内核级tile覆盖盒收缩（1.0=原行为），误用仅优雅降质
+
+
+class ConfigExtra(NamedTuple):
+    """Opt-in render extras beyond the standard ConfigData contract.
+
+    tile_sample_ratio: keep only ~ratio of the tiles per render call
+    (1.0 = full render, the default). Unlike bbox_mult, sampling leaves
+    SKIPPED tiles' pixels undefined — the caller MUST compensate (GT-fill
+    + loss rescale, see FastGSRunner) or the training loss is corrupted.
+    It lives in this separate struct so that a plain ConfigData call can
+    never silently enable partial rendering.
+    """
+    tile_sample_ratio: float = 1.0
 
 
 def assert_check(condition, message):
@@ -127,6 +141,8 @@ class Rasterizer:
         self.tilenum_width = None
         self._geometry_key = None
         self.rast_ctx = RastCtx()
+        # Tile-overlap sampling rotation cursor (persists across render calls)
+        self._sample_off = 0
 
     @staticmethod
     def _gs_to_channel_first(gs: GaussianData) -> GaussianData:
@@ -182,7 +198,8 @@ class Rasterizer:
         self,
         gs: GaussianData,
         camera: CameraData,
-        config: ConfigData = ConfigData()
+        config: ConfigData = ConfigData(),
+        config_extra: ConfigExtra = ConfigExtra()
     ) -> Tuple[Tensor, Tensor, Optional[Tensor], Dict]:
         # Normalise N-first input once at the public enhance-API boundary.
         # ConfigData is an immutable NamedTuple; _replace returns a new instance,
@@ -208,7 +225,7 @@ class Rasterizer:
             self.pix_coord = torch.stack(torch.meshgrid(torch.arange(self.padded_width),
                 torch.arange(self.padded_height), indexing='xy'), dim=-1).to(device)
             self._geometry_key = geometry_key
-        return self._rasterization(gs, camera, config)
+        return self._rasterization(gs, camera, config, config_extra=config_extra)
 
     def rasterization(
         self,
@@ -273,7 +290,8 @@ class Rasterizer:
         gs: GaussianData,
         camera: CameraData,
         config: ConfigData,
-        rast_ctx: Optional[RastCtx] = None
+        rast_ctx: Optional[RastCtx] = None,
+        config_extra: ConfigExtra = ConfigExtra()
     ) -> Tuple[Tensor, Tensor, Optional[Tensor], Dict]:
         # Internal pipeline is channel-first only; `rasterize` normalises input.
         means, quats, scales, opacities = gs.means, gs.quats, gs.scales, gs.opacities
@@ -284,6 +302,8 @@ class Rasterizer:
             camera.ks, camera.camera_model)
         sh_degree, tile_size, render_mode, bg_color = (config.sh_degree, config.tile_size,
             config.render_mode, config.bg_color)
+        bbox_mult = config.bbox_mult                    # kernel-side compact-box factor
+        tile_sample_ratio = config_extra.tile_sample_ratio  # python-side tile sampling
 
         num_gs = means.shape[-1]
         C = viewmats.shape[0]
@@ -306,7 +326,7 @@ class Rasterizer:
                 )
 
                 image, depth, alpha, info = self._rasterization(
-                    gs_per_view, cam_per_view, config, RastCtx()
+                    gs_per_view, cam_per_view, config, RastCtx(), config_extra=config_extra
                 )
                 rendered.append(image)
                 depths_per_view.append(depth)
@@ -392,12 +412,20 @@ class Rasterizer:
                     width,
                     height,
                     tile_size,
+                    bbox_mult
                 )
             )
-            sorted_cnts = tile_offsets.squeeze(-1)[:, :, -1]
+            # tile_sums_3d represent the number of overlapped gaussian splats per tile
+            tile_sums_3d = tile_sums.squeeze(-1)
+            tile_sums_3d, _sample_mask_2d, _ratio_eff = self._sample_tiles(
+                tile_sums_3d, tile_sample_ratio
+            )
+            if _sample_mask_2d is not None:
+                sorted_cnts = tile_sums_3d.sum(dim=-1)
+            else:
+                sorted_cnts = tile_offsets.squeeze(-1)[:, :, -1]
             sorted_cnts_flatten = sorted_cnts.flatten()
             sorted_offset = torch.cumsum(sorted_cnts_flatten, dim=0)
-            tile_sums_3d = tile_sums.squeeze(-1)
             tile_sums_cpu = tile_sums_3d.cpu().to(torch.int64)
 
             vector_num = acl.get_device_capability(0, 1)[0]
@@ -480,4 +508,31 @@ class Rasterizer:
             "alpha_max": rast_ctx.alpha_max,
             "grad_abs": rast_ctx.grad_abs,
         }
+        if _sample_mask_2d is not None:
+            _ts = self.tile_size
+            _pm = _sample_mask_2d.repeat_interleave(_ts, 0).repeat_interleave(_ts, 1)
+            meta["tile_sample_mask"] = _pm[:height, :width]
+            meta["tile_sample_ratio_eff"] = _ratio_eff
         return render_colors, render_depths, None, meta
+
+    def _sample_tiles(self, tile_sums_3d, tile_sample_ratio):
+        # Tile-overlap sampling: keep a rotating subset of tiles per step.
+        # Zeroing a skipped tile's instance count removes its instances from
+        # the sort/render fwd pipeline and from calc_render backward.
+        # Count-based selection: keep round(ratio*T) tiles per step, so ANY
+        # ratio works (not just 1/K grids; 0.75 really keeps 75%). _sel is
+        # strictly increasing over [0,T) (uniform scatter); the persistent
+        # cursor rotates the start by 1 per step, so every tile is kept in
+        # exactly round(ratio*T) of every _n_tiles steps.
+        if not 0.0 < tile_sample_ratio < 1.0:
+            return tile_sums_3d, None, 1.0
+        _n_tiles = tile_sums_3d.shape[-1]
+        _n = max(1, int(round(tile_sample_ratio * _n_tiles)))
+        _sel = (torch.arange(_n, device=tile_sums_3d.device) * _n_tiles) // _n
+        _keep = torch.zeros(_n_tiles, dtype=torch.bool, device=tile_sums_3d.device)
+        _keep[(_sel + self._sample_off) % _n_tiles] = True
+        _ratio_eff = _n / _n_tiles
+        self._sample_off = (self._sample_off + 1) % _n_tiles
+        tile_sums_3d = tile_sums_3d * _keep.to(tile_sums_3d.dtype)
+        _sample_mask_2d = _keep.view(self.tilenum_height, self.tilenum_width)
+        return tile_sums_3d, _sample_mask_2d, _ratio_eff

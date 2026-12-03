@@ -57,12 +57,12 @@
 #include <cmath>
 #include <cstdint>
 
-#include "register/op_def_registry.h"                              // OP_ADD / OpDef registry
-#include "op_common/log/log.h"                                     // OP_LOGE, OP_CHECK_NULL_WITH_CONTEXT
-#include "op_common/op_host/util/platform_util.h"                  // PlatformAscendC, fe::PlatFormInfos, gert::TilingContext
-#include "../../op_kernel/arch35/flash_gaussian_build_mask_tiling_struct.h"     // FlashGaussianBuildMaskTilingData / FlashGaussianBuildMaskEmptyTilingData, GATHER_NUM_SLOTS
-#include "../../op_kernel/arch35/flash_gaussian_build_mask_struct.h"             // ASCENDC_TPL BOOL isEmptyTensor declaration (GET_TPL_TILING_KEY)
-#include "flash_gaussian_build_mask_tiling_arch35.h"                            // FlashGaussianBuildMaskCompileInfo
+#include "register/op_def_registry.h"             // OP_ADD / OpDef registry
+#include "op_common/log/log.h"                    // OP_LOGE, OP_CHECK_NULL_WITH_CONTEXT
+#include "op_common/op_host/util/platform_util.h" // PlatformAscendC, fe::PlatFormInfos, gert::TilingContext
+#include "../../op_kernel/arch35/flash_gaussian_build_mask_tiling_struct.h" // FlashGaussianBuildMaskTilingData / FlashGaussianBuildMaskEmptyTilingData, GATHER_NUM_SLOTS
+#include "../../op_kernel/arch35/flash_gaussian_build_mask_struct.h" // ASCENDC_TPL BOOL isEmptyTensor declaration (GET_TPL_TILING_KEY)
+#include "flash_gaussian_build_mask_tiling_arch35.h"                 // FlashGaussianBuildMaskCompileInfo
 
 namespace optiling {
 
@@ -73,20 +73,20 @@ namespace {
 // ---------------------------------------------------------------------------
 
 // HostTiling.md §4 (UB batching, normal branch):
-constexpr float UB_RATIO = 0.85F;          // UB budget ratio: absorbs the 5 uint8 compare lanes
-constexpr uint32_t TASK_BUFFER_NUM = 20;   // P value: fp32-equivalent lanes per gaussian (§1.2)
-constexpr int32_t FLOAT_SIZE = 4;          // fp32 bytes
-constexpr uint32_t ALIGN_VALUE = 64;       // 64 elements = 256B (8×32B datablock) copy alignment
+constexpr float UB_RATIO = 0.85F;        // UB budget ratio: absorbs the 5 uint8 compare lanes
+constexpr uint32_t TASK_BUFFER_NUM = 20; // P value: fp32-equivalent lanes per gaussian (§1.2)
+constexpr int32_t FLOAT_SIZE = 4;        // fp32 bytes
+constexpr uint32_t ALIGN_VALUE = 64;     // 64 elements = 256B (8×32B datablock) copy alignment
 
 // Interface.md §82-83 / §86-87 (rank / channel / value-range / attr locks):
-constexpr int64_t GAUSS_NUM_MAX = 16777215;      // N ≤ 2^24−1 (gauss_index fp32 encoding bound)
-constexpr int64_t GAUSS_NUM_MIN = 0;             // N ≥ 0 (empty N=0 routes to the empty branch)
-constexpr int64_t NUM_TILE_MIN = 1;              // NumTile ∈ [1, 65536] (0/empty tile grid illegal)
+constexpr int64_t GAUSS_NUM_MAX = 16777215; // N ≤ 2^24−1 (gauss_index fp32 encoding bound)
+constexpr int64_t GAUSS_NUM_MIN = 0;        // N ≥ 0 (empty N=0 routes to the empty branch)
+constexpr int64_t NUM_TILE_MIN = 1;         // NumTile ∈ [1, 65536] (0/empty tile grid illegal)
 constexpr int64_t NUM_TILE_MAX = 65536;
-constexpr int64_t VIEW_DIM_MIN = 0;              // B, C ≥ 0 (B=0/C=0 route to the empty branch)
-constexpr double IMAGE_SIZE_MIN = 1.0;           // image_width / image_height ∈ [1.0, 4294967295.0]
+constexpr int64_t VIEW_DIM_MIN = 0;    // B, C ≥ 0 (B=0/C=0 route to the empty branch)
+constexpr double IMAGE_SIZE_MIN = 1.0; // image_width / image_height ∈ [1.0, 4294967295.0]
 constexpr double IMAGE_SIZE_MAX = 4294967295.0;
-constexpr int64_t TILE_SIZE_MIN = 1;             // tile_size ∈ [1, 2^63−1] (positive integer)
+constexpr int64_t TILE_SIZE_MIN = 1; // tile_size ∈ [1, 2^63−1] (positive integer)
 
 // Interface.md §82 input table (OpDef registration order). 8 inputs / 3
 // outputs; the tiling function validates the input side only (see ② below).
@@ -113,15 +113,15 @@ const ge::DataType INPUT_DTYPES[INPUT_NUM] = {ge::DT_FLOAT, ge::DT_FLOAT, ge::DT
                                               ge::DT_FLOAT, ge::DT_INT32, ge::DT_FLOAT, ge::DT_FLOAT};
 
 // Input names (log anchors, Interface.md §82 order).
-const char *const INPUT_NAMES[INPUT_NUM] = {"means2d", "opacity",   "conics",  "covars2d",
-                                            "depths",   "cnt",       "tile_grid", "gather_mask"};
+const char *const INPUT_NAMES[INPUT_NUM] = {"means2d", "opacity", "conics",    "covars2d",
+                                            "depths",  "cnt",     "tile_grid", "gather_mask"};
 
 // TilingKey.md §1: single BOOL template parameter isEmptyTensor occupies
 // 1 bit by value → GET_TPL_TILING_KEY(0) = 0 (normal main template),
 // GET_TPL_TILING_KEY(1) = 1 (empty short-circuit template). These are the
 // TPL selector VALUES (not pre-encoded keys) passed to GET_TPL_TILING_KEY.
-constexpr uint64_t TPL_SEL_NORMAL = 0U;   // isEmptyTensor = 0
-constexpr uint64_t TPL_SEL_EMPTY = 1U;    // isEmptyTensor = 1
+constexpr uint64_t TPL_SEL_NORMAL = 0U; // isEmptyTensor = 0
+constexpr uint64_t TPL_SEL_EMPTY = 1U;  // isEmptyTensor = 1
 
 // ---------------------------------------------------------------------------
 // CeilAttr(a, b) — ceil(a / b) for a Float attr over a positive Int attr
@@ -147,8 +147,7 @@ inline int64_t CeilAttr(const float a, const int64_t b)
 // ---------------------------------------------------------------------------
 inline uint32_t ComputeGaussNumPerLoop(const uint64_t ubTotalSize)
 {
-    uint32_t gaussNumPerLoop =
-        static_cast<uint32_t>((ubTotalSize * UB_RATIO) / (TASK_BUFFER_NUM * FLOAT_SIZE));
+    uint32_t gaussNumPerLoop = static_cast<uint32_t>((ubTotalSize * UB_RATIO) / (TASK_BUFFER_NUM * FLOAT_SIZE));
     gaussNumPerLoop = (gaussNumPerLoop + ALIGN_VALUE - 1) / ALIGN_VALUE * ALIGN_VALUE;
     return gaussNumPerLoop;
 }
@@ -164,22 +163,22 @@ inline uint32_t ComputeGaussNumPerLoop(const uint64_t ubTotalSize)
 // (view-major): bcIdx = task / numTile, tIdx = task % numTile.
 // ---------------------------------------------------------------------------
 inline void ComputeTaskSplit(const uint32_t batchSize, const uint32_t cameraNum, const uint32_t numTile,
-                              const uint32_t availCores, FlashGaussianBuildMaskTilingData *td)
+                             const uint32_t availCores, FlashGaussianBuildMaskTilingData *td)
 {
     // uint64 intermediate against overflow (B·C·numTile stays within uint32
     // for allocatable outputs, TilingData.md field-width note).
     td->taskTotal = static_cast<uint32_t>(static_cast<uint64_t>(batchSize) * cameraNum * numTile);
     // availCores = min(AIV 核数, gather_mask BLOCK_NUM)（调用侧工作区行数上界，
     // 见 ⑤ gather 行配给）；taskTotal < availCores 时收缩。
-    uint32_t blockDim = availCores;                       // dynamic core count, never hardcoded
-    td->taskNumPerScore = td->taskTotal / blockDim;    // short-core task count (floor)
-    td->taskNumPerLcore = td->taskNumPerScore + 1;     // long-core task count
-    td->numLcore = td->taskTotal % blockDim;           // long-core count (remainder cores)
-    if (td->taskNumPerScore == 0) {                    // taskTotal < core count: shrink
-        blockDim = td->numLcore;                       // all in-ring cores are long cores
+    uint32_t blockDim = availCores;                 // dynamic core count, never hardcoded
+    td->taskNumPerScore = td->taskTotal / blockDim; // short-core task count (floor)
+    td->taskNumPerLcore = td->taskNumPerScore + 1;  // long-core task count
+    td->numLcore = td->taskTotal % blockDim;        // long-core count (remainder cores)
+    if (td->taskNumPerScore == 0) {                 // taskTotal < core count: shrink
+        blockDim = td->numLcore;                    // all in-ring cores are long cores
     }
-    td->numScore = blockDim - td->numLcore;            // short-core count (0 after shrink)
-    td->blockDim = blockDim;                           // numScore + numLcore == blockDim always
+    td->numScore = blockDim - td->numLcore; // short-core count (0 after shrink)
+    td->blockDim = blockDim;                // numScore + numLcore == blockDim always
 }
 
 // ---------------------------------------------------------------------------
@@ -199,17 +198,17 @@ inline void ComputeEmptyFillSplit(const uint32_t batchSize, const uint32_t camer
         td->fillNumPerLcore = 0;
         td->numLcore = 0;
         td->numScore = 0;
-        td->blockDim = 1;                              // ⛔ SetBlockDim(0) forbidden
+        td->blockDim = 1; // ⛔ SetBlockDim(0) forbidden
         return;
     }
     uint32_t blockDim = aivCoreNum;
-    td->fillNumPerScore = td->fillTotal / blockDim;    // short-core fill count (floor)
-    td->fillNumPerLcore = td->fillNumPerScore + 1;     // long-core fill count
-    td->numLcore = td->fillTotal % blockDim;           // long-core count (remainder cores)
-    if (td->fillNumPerScore == 0) {                    // fillTotal < core count: shrink
-        blockDim = td->numLcore;                       // same shrink semantics as §5.1
+    td->fillNumPerScore = td->fillTotal / blockDim; // short-core fill count (floor)
+    td->fillNumPerLcore = td->fillNumPerScore + 1;  // long-core fill count
+    td->numLcore = td->fillTotal % blockDim;        // long-core count (remainder cores)
+    if (td->fillNumPerScore == 0) {                 // fillTotal < core count: shrink
+        blockDim = td->numLcore;                    // same shrink semantics as §5.1
     }
-    td->numScore = blockDim - td->numLcore;            // short-core count (0 after shrink)
+    td->numScore = blockDim - td->numLcore; // short-core count (0 after shrink)
     td->blockDim = blockDim;
 }
 
@@ -249,8 +248,7 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
         }
         const size_t rank = inShapes[i]->GetStorageShape().GetDimNum();
         const bool validRank = i == IDX_CNT ? (rank == 2U || rank == 3U) : rank == INPUT_RANKS[i];
-        if (!validRank || desc->GetDataType() != INPUT_DTYPES[i] ||
-            desc->GetStorageFormat() != ge::FORMAT_ND) {
+        if (!validRank || desc->GetDataType() != INPUT_DTYPES[i] || desc->GetStorageFormat() != ge::FORMAT_ND) {
             OP_LOGE("FlashGaussianBuildMask", "input %s rank/dtype/format mismatch", INPUT_NAMES[i]);
             return ge::GRAPH_FAILED;
         }
@@ -265,11 +263,11 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
     OP_CHECK_NULL_WITH_CONTEXT(context, platformInfo);
     auto platform = platform_ascendc::PlatformAscendC(platformInfo);
     uint64_t ubTotalSize = 0;
-    platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubTotalSize);   // A5 ≈ 248KB magnitude
-    const uint32_t aivCoreNum = platform.GetCoreNumAiv();                     // A5: 56/64, never hardcoded
+    platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubTotalSize); // A5 ≈ 248KB magnitude
+    const uint32_t aivCoreNum = platform.GetCoreNumAiv();                    // A5: 56/64, never hardcoded
     if (aivCoreNum == 0 || ubTotalSize == 0) {
-        OP_LOGE("FlashGaussianBuildMask", "invalid platform params: aivCoreNum=%u ubTotalSize=%lu",
-                aivCoreNum, static_cast<unsigned long>(ubTotalSize));
+        OP_LOGE("FlashGaussianBuildMask", "invalid platform params: aivCoreNum=%u ubTotalSize=%lu", aivCoreNum,
+                static_cast<unsigned long>(ubTotalSize));
         return ge::GRAPH_FAILED;
     }
     // Workspace: system workspace only (§6, both branches identical).
@@ -287,8 +285,8 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
     constexpr int64_t channels[] = {2, 1, 3, 3, 1};
     for (size_t i = IDX_MEANS2D; i <= IDX_DEPTHS; ++i) {
         const auto &shape = inShapes[i]->GetStorageShape();
-        if (shape.GetDim(0) != batch || shape.GetDim(1) != camera ||
-            shape.GetDim(2) != channels[i] || shape.GetDim(3) != gauss) {
+        if (shape.GetDim(0) != batch || shape.GetDim(1) != camera || shape.GetDim(2) != channels[i] ||
+            shape.GetDim(3) != gauss) {
             OP_LOGE("FlashGaussianBuildMask", "input %s shape mismatch", INPUT_NAMES[i]);
             return ge::GRAPH_FAILED;
         }
@@ -296,8 +294,8 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
     const auto &cntShape = inShapes[IDX_CNT]->GetStorageShape();
     const auto &gatherShape = inShapes[IDX_GATHER_MASK]->GetStorageShape();
     if (cntShape.GetDim(0) != batch || cntShape.GetDim(1) != camera ||
-        inShapes[IDX_TILE_GRID]->GetStorageShape().GetDim(1) != 2 ||
-        gatherShape.GetDim(1) != GATHER_NUM_SLOTS || gatherShape.GetDim(2) != gauss) {
+        inShapes[IDX_TILE_GRID]->GetStorageShape().GetDim(1) != 2 || gatherShape.GetDim(1) != GATHER_NUM_SLOTS ||
+        gatherShape.GetDim(2) != gauss) {
         OP_LOGE("FlashGaussianBuildMask", "cnt/tile_grid/gather_mask shape mismatch");
         return ge::GRAPH_FAILED;
     }
@@ -306,14 +304,14 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
     // B/C ≥ 0 (Interface.md §83).
     if (gauss < GAUSS_NUM_MIN || gauss > GAUSS_NUM_MAX || numTile < NUM_TILE_MIN || numTile > NUM_TILE_MAX ||
         batch < VIEW_DIM_MIN || camera < VIEW_DIM_MIN) {
-        OP_LOGE("FlashGaussianBuildMask",
-                "axis value out of range: B=%ld C=%ld N=%ld NumTile=%ld (shape_mismatch)", batch, camera, gauss,
-                numTile);
+        OP_LOGE("FlashGaussianBuildMask", "axis value out of range: B=%ld C=%ld N=%ld NumTile=%ld (shape_mismatch)",
+                batch, camera, gauss, numTile);
         return ge::GRAPH_FAILED;
     }
 
     if (batch > UINT32_MAX || camera > UINT32_MAX ||
-        (camera != 0 && numTile != 0 && static_cast<uint64_t>(batch) > UINT32_MAX / static_cast<uint64_t>(camera) / numTile)) {
+        (camera != 0 && numTile != 0 &&
+         static_cast<uint64_t>(batch) > UINT32_MAX / static_cast<uint64_t>(camera) / numTile)) {
         OP_LOGE("FlashGaussianBuildMask", "task count exceeds uint32 range");
         return ge::GRAPH_FAILED;
     }
@@ -327,9 +325,17 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
         OP_LOGE("FlashGaussianBuildMask", "attrs unavailable (null_input)");
         return ge::GRAPH_FAILED;
     }
-    const float *imageWidthPtr = attrs->GetAttrPointer<float>(0);    // image_width (Float)
-    const float *imageHeightPtr = attrs->GetAttrPointer<float>(1);   // image_height (Float)
-    const int32_t *tileSizePtr = attrs->GetAttrPointer<int32_t>(2);  // tile_size (Int)
+    const float *imageWidthPtr = attrs->GetAttrPointer<float>(0);   // image_width (Float)
+    const float *imageHeightPtr = attrs->GetAttrPointer<float>(1);  // image_height (Float)
+    const int32_t *tileSizePtr = attrs->GetAttrPointer<int32_t>(2); // tile_size (Int)
+    // bbox_mult (Float): FastGS-style compact box multiplier scaling the tile coverage Mahalanobis threshold
+    // 1.0 = original behavior; valid domain (0.0, 1.0]
+    const float *bbox_multPtr = attrs->GetAttrPointer<float>(3);
+    const float bbox_mult = (bbox_multPtr != nullptr && std::isfinite(*bbox_multPtr)) ? *bbox_multPtr : 1.0f;
+    if (bbox_mult <= 0.0f || bbox_mult > 1.0f) {
+        OP_LOGE("FlashGaussianBuildMask", "attr bbox_mult out of range: %f (attribute_value_out_of_range)", bbox_mult);
+        return ge::GRAPH_FAILED;
+    }
     if (imageWidthPtr == nullptr || imageHeightPtr == nullptr || tileSizePtr == nullptr) {
         OP_LOGE("FlashGaussianBuildMask", "attr image_width/image_height/tile_size missing (null_input)");
         return ge::GRAPH_FAILED;
@@ -337,10 +343,9 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
     const float imageWidth = *imageWidthPtr;
     const float imageHeight = *imageHeightPtr;
     const int64_t tileSize = static_cast<int64_t>(*tileSizePtr);
-    if (!std::isfinite(imageWidth) || !std::isfinite(imageHeight) ||
-        static_cast<double>(imageWidth) < IMAGE_SIZE_MIN || static_cast<double>(imageWidth) > IMAGE_SIZE_MAX ||
-        static_cast<double>(imageHeight) < IMAGE_SIZE_MIN || static_cast<double>(imageHeight) > IMAGE_SIZE_MAX ||
-        tileSize < TILE_SIZE_MIN) {
+    if (!std::isfinite(imageWidth) || !std::isfinite(imageHeight) || static_cast<double>(imageWidth) < IMAGE_SIZE_MIN ||
+        static_cast<double>(imageWidth) > IMAGE_SIZE_MAX || static_cast<double>(imageHeight) < IMAGE_SIZE_MIN ||
+        static_cast<double>(imageHeight) > IMAGE_SIZE_MAX || tileSize < TILE_SIZE_MIN) {
         OP_LOGE("FlashGaussianBuildMask",
                 "attr out of range: image_width=%f image_height=%f tile_size=%ld (attribute_value_out_of_range)",
                 imageWidth, imageHeight, tileSize);
@@ -351,8 +356,8 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
     const int64_t cols = CeilAttr(imageWidth, tileSize);
     const int64_t numTileByAttr = rows <= NUM_TILE_MAX && cols <= NUM_TILE_MAX ? rows * cols : -1;
     if (numTile != numTileByAttr) {
-        OP_LOGE("FlashGaussianBuildMask", "tile_grid rows %ld != ceil(H/ts)*ceil(W/ts) = %ld (shape_mismatch)",
-                numTile, numTileByAttr);
+        OP_LOGE("FlashGaussianBuildMask", "tile_grid rows %ld != ceil(H/ts)*ceil(W/ts) = %ld (shape_mismatch)", numTile,
+                numTileByAttr);
         return ge::GRAPH_FAILED;
     }
     // ⑤ gather_mask 行配给（branch-aware，DESIGN-BRANCH-0.md §8「每核独占一行」）：
@@ -371,9 +376,7 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
                     gatherDim0);
             return ge::GRAPH_FAILED;
         }
-        maxCores = (static_cast<int64_t>(aivCoreNum) < gatherDim0)
-                       ? aivCoreNum
-                       : static_cast<uint32_t>(gatherDim0);
+        maxCores = (static_cast<int64_t>(aivCoreNum) < gatherDim0) ? aivCoreNum : static_cast<uint32_t>(gatherDim0);
     }
 
     // ===== ④ empty-tensor routing (shape-driven only; empty first, normal
@@ -384,24 +387,25 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
         OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
         ComputeEmptyFillSplit(static_cast<uint32_t>(batch), static_cast<uint32_t>(camera),
                               static_cast<uint32_t>(numTile), aivCoreNum, tiling);
-        context->SetBlockDim(tiling->blockDim);              // fillTotal=0 → 1, never 0
-        context->SetTilingKey(GET_TPL_TILING_KEY(TPL_SEL_EMPTY));   // = 1 → …_1_mix_aiv
+        context->SetBlockDim(tiling->blockDim);                   // fillTotal=0 → 1, never 0
+        context->SetTilingKey(GET_TPL_TILING_KEY(TPL_SEL_EMPTY)); // = 1 → …_1_mix_aiv
     } else {
         // normal main template: UB batching (§4) + flat task split (§5.1).
         auto *tiling = context->GetTilingData<FlashGaussianBuildMaskTilingData>();
         OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
-        ComputeTaskSplit(static_cast<uint32_t>(batch), static_cast<uint32_t>(camera),
-                         static_cast<uint32_t>(numTile), maxCores, tiling);
+        ComputeTaskSplit(static_cast<uint32_t>(batch), static_cast<uint32_t>(camera), static_cast<uint32_t>(numTile),
+                         maxCores, tiling);
         tiling->batchSize = static_cast<uint32_t>(batch);
         tiling->cameraNum = static_cast<uint32_t>(camera);
         tiling->numTile = static_cast<uint32_t>(numTile);
         tiling->gaussNum = static_cast<uint32_t>(gauss);
         tiling->gaussNumPerLoop = ComputeGaussNumPerLoop(ubTotalSize);
-        tiling->imageWidth = imageWidth;                     // Float attr passthrough (fp32)
-        tiling->imageHeight = imageHeight;                   // Float attr passthrough (fp32)
-        tiling->tileSize = static_cast<float>(tileSize);     // Int attr → fp32
+        tiling->imageWidth = imageWidth;                 // Float attr passthrough (fp32)
+        tiling->imageHeight = imageHeight;               // Float attr passthrough (fp32)
+        tiling->tileSize = static_cast<float>(tileSize); // Int attr → fp32
+        tiling->bbox_mult2 = 2.0f * bbox_mult;           // pre-multiply on host; kernel reads it directly
         tiling->ubTotalSize = ubTotalSize;
-        context->SetBlockDim(tiling->blockDim);              // shrunk dynamic core count
+        context->SetBlockDim(tiling->blockDim);                    // shrunk dynamic core count
         context->SetTilingKey(GET_TPL_TILING_KEY(TPL_SEL_NORMAL)); // = 0 → …_0_mix_aiv
     }
 

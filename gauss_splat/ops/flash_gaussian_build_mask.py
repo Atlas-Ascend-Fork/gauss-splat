@@ -30,7 +30,8 @@ class FlashGaussianBuildMask(Function):
                 tile_grid: torch.Tensor,
                 image_width,
                 image_height,
-                tile_size=64):
+                tile_size=64,
+                bbox_mult=1.0):
 
         if opacity is None:
             raise ValueError("Opacity must be Tensor while using FlashGS.")
@@ -45,7 +46,8 @@ class FlashGaussianBuildMask(Function):
             tile_grid,
             float(image_width),
             float(image_height),
-            tile_size
+            tile_size,
+            bbox_mult
         )
         return tile_sum, tile_offset, tile_depths, gauss_index
 

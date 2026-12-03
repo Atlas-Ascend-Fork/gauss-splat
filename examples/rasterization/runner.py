@@ -32,6 +32,7 @@ from gauss_splat import Rasterizer as _GSRasterizer
 from gauss_splat import GaussianData
 from gauss_splat import CameraData
 from gauss_splat import ConfigData
+from gauss_splat import ConfigExtra
 
 
 def is_arch35() -> bool:
@@ -82,11 +83,12 @@ class Rasterizer:
         self,
         splats: dict,
         camera: CameraData,
-        config: ConfigData
+        config: ConfigData,
+        config_extra: ConfigExtra = ConfigExtra()
     ) -> Tuple:
         gs = _to_gaussian_data(splats, self.cfg.is_channel_first)
         return self._impl.rasterize(
-            gs, camera, config
+            gs, camera, config, config_extra=config_extra
         )
 
 

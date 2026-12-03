@@ -57,6 +57,7 @@ def load_rasterization_method():
                   and node.name in ("assert_check", "_validate_inputs")]
     namespace = {
         "Dict": Dict, "Optional": Optional, "Tuple": Tuple, "Tensor": object, "RastCtx": object,
+        "ConfigExtra": type("ConfigExtra", (), {"tile_sample_ratio": 1.0}),
         "NamedTuple": NamedTuple,
         "torch": type("TorchStub", (), {"cat": staticmethod(concatenate),
                                          "exp": staticmethod(lambda value: value),
@@ -91,7 +92,7 @@ class MultiCameraDispatchTest(unittest.TestCase):
             def __init__(self):
                 self.calls = calls
 
-            def _rasterization(self, view_gs, view_camera, view_config, ctx):
+            def _rasterization(self, view_gs, view_camera, view_config, ctx, config_extra=None):
                 self.calls.append((view_camera.w2c.camera_index, ctx, view_gs, view_config))
                 info = {
                     "means2d": TensorStub((1, 1, 2, 5), True),
@@ -174,7 +175,8 @@ class MultiCameraAutogradTest(unittest.TestCase):
         originals = []
 
         class Renderer:
-            def _rasterization(self, view_gs, view_camera, config, ctx):
+            @classmethod
+            def _rasterization(cls, view_gs, view_camera, config, ctx, config_extra=None):
                 index = int(view_camera.w2c[0, 0, 3].item())
                 m = (view_gs.means[:2] * (index + 1))[None, None]
                 originals.append(m)

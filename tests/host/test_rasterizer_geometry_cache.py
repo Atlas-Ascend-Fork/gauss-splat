@@ -62,7 +62,7 @@ class Array:
 def load_rasterizer():
     path = ROOT / "gauss_splat" / "ops" / "rendering.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    wanted = ("GaussianData", "CameraData", "ConfigData", "Rasterizer")
+    wanted = ("GaussianData", "CameraData", "ConfigData", "ConfigExtra", "Rasterizer")
     nodes = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name in wanted]
     assert [node.name for node in nodes] == list(wanted), \
         f"rendering.py 缺少类定义: {sorted(set(wanted) - {node.name for node in nodes})}"
@@ -98,7 +98,7 @@ def render(rasterizer, size, tile_size, device="cpu"):
     }
     camera = (np.eye(4)[None], np.eye(3)[None], "RGB")
 
-    def mock_pipeline(gs, camera, config, rast_ctx=None):
+    def mock_pipeline(gs, camera, config, config_extra=None, rast_ctx=None):
         width, height = camera.width, camera.height
         tile_pixels = rasterizer.tile_size ** 2
         tiles = Array(np.zeros((rasterizer.tile_grid.shape[0], tile_pixels, 3)))

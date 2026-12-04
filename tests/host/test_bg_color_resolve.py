@@ -121,7 +121,7 @@ class TestRasterizationBgWiring(unittest.TestCase):
 
         captured = {}
 
-        def fake(self, gs, camera, config, rast_ctx=None):
+        def fake(self, gs, camera, config, config_extra=None, rast_ctx=None):
             captured["bg"] = config.bg_color
             return (torch.zeros(1, 3, 8, 8), torch.zeros(1, 8, 8), None, {})
 

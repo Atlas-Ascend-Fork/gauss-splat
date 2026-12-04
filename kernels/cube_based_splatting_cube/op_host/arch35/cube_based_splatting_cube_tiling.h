@@ -1,0 +1,21 @@
+#include "register/tilingdata_base.h"
+
+namespace optiling {
+BEGIN_TILING_DATA_DEF(CubeBasedSplattingCubeTilingData)
+  TILING_DATA_FIELD_DEF(int32_t, batch_size);
+  TILING_DATA_FIELD_DEF(int32_t, camera_num);
+  TILING_DATA_FIELD_DEF(int32_t, num_tile);
+  TILING_DATA_FIELD_DEF(int32_t, gauss_num);
+  TILING_DATA_FIELD_DEF(int32_t, tile_size);
+  TILING_DATA_FIELD_DEF(int32_t, color_dims);
+  TILING_DATA_FIELD_DEF(int32_t, total_gauss_all_tiles);
+  TILING_DATA_FIELD_DEF(int32_t, opacity_dim);
+  TILING_DATA_FIELD_DEF(int32_t, conics_dim);
+  TILING_DATA_FIELD_DEF(int32_t, lb_sched_dim);
+  TILING_DATA_FIELD_DEF(int32_t, vector_core_num);
+  TILING_DATA_FIELD_DEF(int32_t, cal_pixel);
+  TILING_DATA_FIELD_DEF(float, weight_background);
+END_TILING_DATA_DEF;
+
+REGISTER_TILING_DATA_CLASS(CubeBasedSplattingCube, CubeBasedSplattingCubeTilingData)
+}

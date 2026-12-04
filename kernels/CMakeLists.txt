@@ -22,6 +22,17 @@ set(ASCEND_OPS
     spherical_harmonics_bwd
     spherical_harmonics_forward
     fused_adam_multi_lr
+    # CBS operators (A5/arch35 only; skipped automatically on A2/A3 builds
+    # because the arch22 source directories do not exist).
+    cube_based_splatting_cube
+    cube_based_splatting_vec
+    cube_based_splatting_bwd
+    gather_gauss_attrs_for_cbs
+    # CBS variants of shared-name ops whose cbs proto differs from the
+    # 3dgs baseline (renamed with a _cbs suffix to coexist in one package).
+    gaussian_filter_cbs
+    fully_fused_projection_bwd_cbs
+    sh_preprocess_bwd_cbs
 )
 
 set(ASCEND_HOST_SRC "")

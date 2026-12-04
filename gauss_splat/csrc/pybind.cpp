@@ -31,11 +31,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("sf_covars_fused") = true;
     m.attr("sf_render_method") = "clip_lastids";
 
-    m.def("calc_render_fwd_clip_last_ids", &calc_render_fwd_clip_last_ids);
+        m.def("calc_render_fwd_clip_last_ids", &calc_render_fwd_clip_last_ids);
     m.def("calc_render_bwd_clip_last_ids", &calc_render_bwd_clip_last_ids);
     m.def("color_exposure_fwd", &color_exposure_fwd);
     m.def("color_exposure_bwd", &color_exposure_bwd);
     m.def("fused_adam_multi_lr", &fused_adam_multi_lr);
+
+    // CBS (cube-based splatting) ops, migrated from
+    // cann-recipes-spatial-intelligence. A5/arch35 only.
+    m.attr("has_cbs") = true;
+    m.def("projection_three_dims_gaussian_forward_cbs", &projection_three_dims_gaussian_forward_cbs);
+    m.def("spherical_harmonics_forward_cbs", &spherical_harmonics_forward_cbs);
+    m.def("sh_preprocess_cbs", &sh_preprocess_cbs);
+    m.def("sh_preprocess_bwd_cbs", &sh_preprocess_bwd_cbs);
+    m.def("gaussian_filter_cbs", &gaussian_filter_cbs);
+    m.def("fully_fused_projection_bwd_cbs", &fully_fused_projection_bwd_cbs);
+    m.def("cube_based_splatting_stage1", &cube_based_splatting_stage1);
+    m.def("cube_based_splatting_stage2", &cube_based_splatting_stage2);
+    m.def("cube_based_splatting_bwd", &cube_based_splatting_bwd);
+    m.def("get_row_render_schedule", &get_row_render_schedule);
+    m.def("get_batch_render_schedule", &get_batch_render_schedule);
+    m.def("densify_split", &densify_split);
+    m.def("weight_loss_fwd", &weight_loss_fwd);
+    m.def("weight_loss_bwd", &weight_loss_bwd);
 #else
     m.def("calc_render_fwd_double_clip_gsids", &calc_render_fwd_double_clip_gsids);
     m.def("calc_render_bwd_var_clip_gsids", &calc_render_bwd_var_clip_gsids);

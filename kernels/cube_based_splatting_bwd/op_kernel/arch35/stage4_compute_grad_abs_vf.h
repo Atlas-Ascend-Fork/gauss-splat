@@ -1,0 +1,141 @@
+#pragma once
+#include "tensorutils.h"
+
+#ifdef __CCE_AICORE__
+static constexpr MicroAPI::CastTrait stage4_compute_grad_abs_vf_grad_abs_bf16_to_float_zero = { MicroAPI::RegLayout::ZERO, MicroAPI::SatMode::NO_SAT, MicroAPI::MaskMergeMode::ZEROING, RoundMode::CAST_RINT };
+static constexpr MicroAPI::CastTrait stage4_compute_grad_abs_vf_default_castcfg = { MicroAPI::RegLayout::ZERO, MicroAPI::SatMode::NO_SAT, MicroAPI::MaskMergeMode::ZEROING, RoundMode::CAST_RINT };
+#endif
+
+__aicore__ inline void stage4_compute_grad_abs_vf(__ubuf__ bfloat16_t* d_alpha0_ub, __ubuf__ float* gs_attr_ub, __ubuf__ bfloat16_t* pixel_feature_ub, __ubuf__ float* grad_abs_local_out, const int &valid_gs_num, const int &attr_start_pos, const int &cal_pixel, const int &grad_abs_start_pos){
+    __VEC_SCOPE__
+    {
+        MicroAPI::MaskReg _tmp_maskreg_3 = MicroAPI::CreateMask<float, MicroAPI::MaskPattern::ALL>();
+        MicroAPI::MaskReg _tmp_maskreg_2 = MicroAPI::CreateMask<bfloat16_t, MicroAPI::MaskPattern::ALL>();
+        MicroAPI::RegTensor<bfloat16_t> pixel_x_regs[2];
+        MicroAPI::RegTensor<bfloat16_t> pixel_y_regs[2];
+        MicroAPI::RegTensor<bfloat16_t> attr_regs[6];
+        MicroAPI::RegTensor<float> attr_load_reg;
+        MicroAPI::RegTensor<bfloat16_t> attr_bfloat16_reg;
+        MicroAPI::RegTensor<bfloat16_t> d_alpha_regs[2];
+        MicroAPI::RegTensor<bfloat16_t> dx_reg;
+        MicroAPI::RegTensor<bfloat16_t> dy_reg;
+        MicroAPI::RegTensor<bfloat16_t> grad_x_reg;
+        MicroAPI::RegTensor<bfloat16_t> grad_y_reg;
+        MicroAPI::RegTensor<bfloat16_t> temp_reg;
+        MicroAPI::RegTensor<bfloat16_t> opacity_slope;
+        MicroAPI::RegTensor<bfloat16_t> linear_approx_value_a_reg;
+        MicroAPI::RegTensor<bfloat16_t> zero_bfloat16_reg;
+        MicroAPI::RegTensor<bfloat16_t> grad_x_carriers[2];
+        MicroAPI::RegTensor<bfloat16_t> grad_y_carriers[2];
+        MicroAPI::RegTensor<float> grad_x_float_regs[2];
+        MicroAPI::RegTensor<float> grad_y_float_regs[2];
+        MicroAPI::RegTensor<float> abs_acc_x;
+        MicroAPI::RegTensor<float> abs_acc_y;
+        MicroAPI::RegTensor<float> grad_abs_x;
+        MicroAPI::RegTensor<float> grad_abs_y;
+        MicroAPI::UnalignRegForLoad _unalignreg_0;
+        MicroAPI::UnalignRegForStore _unalignreg_1;
+        __ubuf__ float* _cursor_591 = grad_abs_local_out + 2*grad_abs_start_pos;
+        MicroAPI::LoadAlign<bfloat16_t, MicroAPI::LoadDist::DIST_NORM>(pixel_x_regs[0], pixel_feature_ub + 1 * cal_pixel);
+        MicroAPI::LoadAlign<bfloat16_t, MicroAPI::LoadDist::DIST_NORM>(pixel_x_regs[1], pixel_feature_ub + 1 * cal_pixel + 128);
+        MicroAPI::LoadAlign<bfloat16_t, MicroAPI::LoadDist::DIST_NORM>(pixel_y_regs[0], pixel_feature_ub + 2 * cal_pixel);
+        MicroAPI::LoadAlign<bfloat16_t, MicroAPI::LoadDist::DIST_NORM>(pixel_y_regs[1], pixel_feature_ub + 2 * cal_pixel + 128);
+        MicroAPI::Duplicate(linear_approx_value_a_reg, (bfloat16_t)0.3525f, _tmp_maskreg_2);
+        MicroAPI::Duplicate(zero_bfloat16_reg, (bfloat16_t)0.0f, _tmp_maskreg_2);
+        for (uint16_t gs_idx = (uint16_t)0; gs_idx < (uint16_t)valid_gs_num; ++gs_idx) {
+            __ubuf__ float* _cursor_603 = gs_attr_ub + (attr_start_pos + gs_idx);
+            MicroAPI::LoadUnAlignPre<float>(_unalignreg_0, _cursor_603);
+            MicroAPI::LoadUnAlign<float>(attr_load_reg, _unalignreg_0, _cursor_603);
+            MicroAPI::Cast<bfloat16_t, float, stage4_compute_grad_abs_vf_default_castcfg>(attr_bfloat16_reg, attr_load_reg, _tmp_maskreg_2);
+            MicroAPI::Duplicate(attr_regs[0], attr_bfloat16_reg, _tmp_maskreg_2);
+            __ubuf__ float* _cursor_607 = gs_attr_ub + 1 * 1728 + (attr_start_pos + gs_idx);
+            MicroAPI::LoadUnAlignPre<float>(_unalignreg_0, _cursor_607);
+            MicroAPI::LoadUnAlign<float>(attr_load_reg, _unalignreg_0, _cursor_607);
+            MicroAPI::Cast<bfloat16_t, float, stage4_compute_grad_abs_vf_default_castcfg>(attr_bfloat16_reg, attr_load_reg, _tmp_maskreg_2);
+            MicroAPI::Duplicate(attr_regs[1], attr_bfloat16_reg, _tmp_maskreg_2);
+            __ubuf__ float* _cursor_611 = gs_attr_ub + 2 * 1728 + (attr_start_pos + gs_idx);
+            MicroAPI::LoadUnAlignPre<float>(_unalignreg_0, _cursor_611);
+            MicroAPI::LoadUnAlign<float>(attr_load_reg, _unalignreg_0, _cursor_611);
+            MicroAPI::Cast<bfloat16_t, float, stage4_compute_grad_abs_vf_default_castcfg>(attr_bfloat16_reg, attr_load_reg, _tmp_maskreg_2);
+            MicroAPI::Duplicate(attr_regs[2], attr_bfloat16_reg, _tmp_maskreg_2);
+            __ubuf__ float* _cursor_615 = gs_attr_ub + 3 * 1728 + (attr_start_pos + gs_idx);
+            MicroAPI::LoadUnAlignPre<float>(_unalignreg_0, _cursor_615);
+            MicroAPI::LoadUnAlign<float>(attr_load_reg, _unalignreg_0, _cursor_615);
+            MicroAPI::Cast<bfloat16_t, float, stage4_compute_grad_abs_vf_default_castcfg>(attr_bfloat16_reg, attr_load_reg, _tmp_maskreg_2);
+            MicroAPI::Duplicate(attr_regs[3], attr_bfloat16_reg, _tmp_maskreg_2);
+            __ubuf__ float* _cursor_619 = gs_attr_ub + 4 * 1728 + (attr_start_pos + gs_idx);
+            MicroAPI::LoadUnAlignPre<float>(_unalignreg_0, _cursor_619);
+            MicroAPI::LoadUnAlign<float>(attr_load_reg, _unalignreg_0, _cursor_619);
+            MicroAPI::Cast<bfloat16_t, float, stage4_compute_grad_abs_vf_default_castcfg>(attr_bfloat16_reg, attr_load_reg, _tmp_maskreg_2);
+            MicroAPI::Duplicate(attr_regs[4], attr_bfloat16_reg, _tmp_maskreg_2);
+            __ubuf__ float* _cursor_623 = gs_attr_ub + 5 * 1728 + (attr_start_pos + gs_idx);
+            MicroAPI::LoadUnAlignPre<float>(_unalignreg_0, _cursor_623);
+            MicroAPI::LoadUnAlign<float>(attr_load_reg, _unalignreg_0, _cursor_623);
+            MicroAPI::Cast<bfloat16_t, float, stage4_compute_grad_abs_vf_default_castcfg>(attr_bfloat16_reg, attr_load_reg, _tmp_maskreg_2);
+            MicroAPI::Duplicate(attr_regs[5], attr_bfloat16_reg, _tmp_maskreg_2);
+            MicroAPI::LoadAlign<bfloat16_t, MicroAPI::LoadDist::DIST_NORM>(d_alpha_regs[0], d_alpha0_ub + gs_idx * cal_pixel);
+            MicroAPI::LoadAlign<bfloat16_t, MicroAPI::LoadDist::DIST_NORM>(d_alpha_regs[1], d_alpha0_ub + gs_idx * cal_pixel + 128);
+            MicroAPI::Mul(opacity_slope, attr_regs[0], linear_approx_value_a_reg, _tmp_maskreg_2);
+            MicroAPI::Duplicate(abs_acc_x, 0.0f, _tmp_maskreg_3);
+            MicroAPI::Duplicate(abs_acc_y, 0.0f, _tmp_maskreg_3);
+            MicroAPI::Sub(dx_reg, pixel_x_regs[0], attr_regs[1], _tmp_maskreg_2);
+            MicroAPI::Sub(dy_reg, pixel_y_regs[0], attr_regs[2], _tmp_maskreg_2);
+            MicroAPI::Mul(grad_x_reg, attr_regs[3], dx_reg, _tmp_maskreg_2);
+            MicroAPI::Mul(temp_reg, attr_regs[4], dy_reg, _tmp_maskreg_2);
+            MicroAPI::Add(grad_x_reg, grad_x_reg, temp_reg, _tmp_maskreg_2);
+            MicroAPI::Mul(grad_x_reg, grad_x_reg, opacity_slope, _tmp_maskreg_2);
+            MicroAPI::Mul(grad_x_reg, grad_x_reg, d_alpha_regs[0], _tmp_maskreg_2);
+            MicroAPI::Mul(grad_y_reg, attr_regs[4], dx_reg, _tmp_maskreg_2);
+            MicroAPI::Mul(temp_reg, attr_regs[5], dy_reg, _tmp_maskreg_2);
+            MicroAPI::Add(grad_y_reg, grad_y_reg, temp_reg, _tmp_maskreg_2);
+            MicroAPI::Mul(grad_y_reg, grad_y_reg, opacity_slope, _tmp_maskreg_2);
+            MicroAPI::Mul(grad_y_reg, grad_y_reg, d_alpha_regs[0], _tmp_maskreg_2);
+            MicroAPI::Interleave(grad_x_carriers[0], grad_x_carriers[1], grad_x_reg, zero_bfloat16_reg);
+            MicroAPI::Interleave(grad_y_carriers[0], grad_y_carriers[1], grad_y_reg, zero_bfloat16_reg);
+            MicroAPI::Cast<float, bfloat16_t, stage4_compute_grad_abs_vf_grad_abs_bf16_to_float_zero>(grad_x_float_regs[0], grad_x_carriers[0], _tmp_maskreg_3);
+            MicroAPI::Cast<float, bfloat16_t, stage4_compute_grad_abs_vf_grad_abs_bf16_to_float_zero>(grad_y_float_regs[0], grad_y_carriers[0], _tmp_maskreg_3);
+            MicroAPI::Abs(grad_x_float_regs[0], grad_x_float_regs[0], _tmp_maskreg_3);
+            MicroAPI::Abs(grad_y_float_regs[0], grad_y_float_regs[0], _tmp_maskreg_3);
+            MicroAPI::Add(abs_acc_x, abs_acc_x, grad_x_float_regs[0], _tmp_maskreg_3);
+            MicroAPI::Add(abs_acc_y, abs_acc_y, grad_y_float_regs[0], _tmp_maskreg_3);
+            MicroAPI::Cast<float, bfloat16_t, stage4_compute_grad_abs_vf_grad_abs_bf16_to_float_zero>(grad_x_float_regs[1], grad_x_carriers[1], _tmp_maskreg_3);
+            MicroAPI::Cast<float, bfloat16_t, stage4_compute_grad_abs_vf_grad_abs_bf16_to_float_zero>(grad_y_float_regs[1], grad_y_carriers[1], _tmp_maskreg_3);
+            MicroAPI::Abs(grad_x_float_regs[1], grad_x_float_regs[1], _tmp_maskreg_3);
+            MicroAPI::Abs(grad_y_float_regs[1], grad_y_float_regs[1], _tmp_maskreg_3);
+            MicroAPI::Add(abs_acc_x, abs_acc_x, grad_x_float_regs[1], _tmp_maskreg_3);
+            MicroAPI::Add(abs_acc_y, abs_acc_y, grad_y_float_regs[1], _tmp_maskreg_3);
+            MicroAPI::Sub(dx_reg, pixel_x_regs[1], attr_regs[1], _tmp_maskreg_2);
+            MicroAPI::Sub(dy_reg, pixel_y_regs[1], attr_regs[2], _tmp_maskreg_2);
+            MicroAPI::Mul(grad_x_reg, attr_regs[3], dx_reg, _tmp_maskreg_2);
+            MicroAPI::Mul(temp_reg, attr_regs[4], dy_reg, _tmp_maskreg_2);
+            MicroAPI::Add(grad_x_reg, grad_x_reg, temp_reg, _tmp_maskreg_2);
+            MicroAPI::Mul(grad_x_reg, grad_x_reg, opacity_slope, _tmp_maskreg_2);
+            MicroAPI::Mul(grad_x_reg, grad_x_reg, d_alpha_regs[1], _tmp_maskreg_2);
+            MicroAPI::Mul(grad_y_reg, attr_regs[4], dx_reg, _tmp_maskreg_2);
+            MicroAPI::Mul(temp_reg, attr_regs[5], dy_reg, _tmp_maskreg_2);
+            MicroAPI::Add(grad_y_reg, grad_y_reg, temp_reg, _tmp_maskreg_2);
+            MicroAPI::Mul(grad_y_reg, grad_y_reg, opacity_slope, _tmp_maskreg_2);
+            MicroAPI::Mul(grad_y_reg, grad_y_reg, d_alpha_regs[1], _tmp_maskreg_2);
+            MicroAPI::Interleave(grad_x_carriers[0], grad_x_carriers[1], grad_x_reg, zero_bfloat16_reg);
+            MicroAPI::Interleave(grad_y_carriers[0], grad_y_carriers[1], grad_y_reg, zero_bfloat16_reg);
+            MicroAPI::Cast<float, bfloat16_t, stage4_compute_grad_abs_vf_grad_abs_bf16_to_float_zero>(grad_x_float_regs[0], grad_x_carriers[0], _tmp_maskreg_3);
+            MicroAPI::Cast<float, bfloat16_t, stage4_compute_grad_abs_vf_grad_abs_bf16_to_float_zero>(grad_y_float_regs[0], grad_y_carriers[0], _tmp_maskreg_3);
+            MicroAPI::Abs(grad_x_float_regs[0], grad_x_float_regs[0], _tmp_maskreg_3);
+            MicroAPI::Abs(grad_y_float_regs[0], grad_y_float_regs[0], _tmp_maskreg_3);
+            MicroAPI::Add(abs_acc_x, abs_acc_x, grad_x_float_regs[0], _tmp_maskreg_3);
+            MicroAPI::Add(abs_acc_y, abs_acc_y, grad_y_float_regs[0], _tmp_maskreg_3);
+            MicroAPI::Cast<float, bfloat16_t, stage4_compute_grad_abs_vf_grad_abs_bf16_to_float_zero>(grad_x_float_regs[1], grad_x_carriers[1], _tmp_maskreg_3);
+            MicroAPI::Cast<float, bfloat16_t, stage4_compute_grad_abs_vf_grad_abs_bf16_to_float_zero>(grad_y_float_regs[1], grad_y_carriers[1], _tmp_maskreg_3);
+            MicroAPI::Abs(grad_x_float_regs[1], grad_x_float_regs[1], _tmp_maskreg_3);
+            MicroAPI::Abs(grad_y_float_regs[1], grad_y_float_regs[1], _tmp_maskreg_3);
+            MicroAPI::Add(abs_acc_x, abs_acc_x, grad_x_float_regs[1], _tmp_maskreg_3);
+            MicroAPI::Add(abs_acc_y, abs_acc_y, grad_y_float_regs[1], _tmp_maskreg_3);
+            MicroAPI::ReduceSum(grad_abs_x, abs_acc_x, _tmp_maskreg_3);
+            MicroAPI::ReduceSum(grad_abs_y, abs_acc_y, _tmp_maskreg_3);
+            MicroAPI::StoreUnAlign<float, MicroAPI::PostLiteral::POST_MODE_UPDATE>(_cursor_591, grad_abs_x, _unalignreg_1, 1);
+            MicroAPI::StoreUnAlign<float, MicroAPI::PostLiteral::POST_MODE_UPDATE>(_cursor_591, grad_abs_y, _unalignreg_1, 1);
+        }
+        MicroAPI::StoreUnAlignPost<float, MicroAPI::PostLiteral::POST_MODE_UPDATE>(_cursor_591, _unalignreg_1, 0);
+        MicroAPI::LocalMemBar<MicroAPI::MemType::VEC_STORE, MicroAPI::MemType::VEC_LOAD>();
+    }
+}

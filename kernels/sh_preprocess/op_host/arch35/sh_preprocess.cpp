@@ -44,8 +44,9 @@ static ge::graphStatus TilingForShPreprocess(gert::TilingContext *context)
 
     uint32_t taskNumPerCore = (gaussianNum + blockDim - 1) / blockDim;
 
-    // means, directions and norm occupy seven float arrays in UB.
-    uint64_t bufPerLoop = (AXIS_NUM * 2 + 1) * FLOAT_SZ;
+    // UB buffers: double-buffered means (2*3) + double-buffered dirs (2*3) + single norm (1),
+    // so 13 floats per loop account for the ping/pong input & output slots.
+    uint64_t bufPerLoop = (AXIS_NUM * 2 * 2 + 1) * FLOAT_SZ;
     uint32_t taskNumPerLoop = static_cast<uint32_t>((ubTotalSize * UB_RATIO) / bufPerLoop);
     taskNumPerLoop = (taskNumPerLoop / ALIGN) * ALIGN;
     if (taskNumPerLoop == 0) taskNumPerLoop = ALIGN;

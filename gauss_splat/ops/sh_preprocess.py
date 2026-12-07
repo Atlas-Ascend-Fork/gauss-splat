@@ -14,7 +14,10 @@ from gauss_splat.gsplat_c import sh_preprocess_bwd
 
 
 class ShPreprocess(Function):
-    """Compute camera-to-Gaussian unit directions in channel-first layout."""
+    """Compute camera-to-Gaussian unit directions in channel-first layout.
+
+    Only camera 0 of `camtoworlds` ([C, 4, 4], C >= 1) is used.
+    """
 
     @staticmethod
     def forward(ctx, camtoworlds: torch.Tensor, means: torch.Tensor) -> torch.Tensor:

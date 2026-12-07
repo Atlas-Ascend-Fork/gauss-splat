@@ -20,8 +20,10 @@ at::Tensor sh_preprocess_fwd(const at::Tensor& camtoworlds, const at::Tensor& me
     TORCH_CHECK(camtoworlds.device() == means.device(), "inputs must be on the same device");
     TORCH_CHECK(camtoworlds.scalar_type() == at::kFloat && means.scalar_type() == at::kFloat,
                 "inputs must be float32");
-    TORCH_CHECK(camtoworlds.sizes() == at::IntArrayRef({1, 4, 4}),
-                "camtoworlds must have shape [1,4,4]");
+    // Only camera 0 is read by the kernel, so [C, 4, 4] with C >= 1 is accepted.
+    TORCH_CHECK(camtoworlds.dim() == 3 && camtoworlds.size(0) >= 1 &&
+                camtoworlds.size(1) == 4 && camtoworlds.size(2) == 4,
+                "camtoworlds must have shape [C,4,4]");
     TORCH_CHECK(means.dim() == 2 && means.size(0) == 3 && means.size(1) > 0,
                 "means must have shape [3,N] with N > 0");
 

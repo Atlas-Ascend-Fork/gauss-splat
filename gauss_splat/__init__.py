@@ -28,10 +28,6 @@ __all__ = [
     # CBS (cube-based splatting) APIs, A5/arch35 only.
     "has_cbs_support",
     "cube_based_splatting",
-    "projection_three_dims_gaussian_fused_cbs",
-    "sh_preprocess_cbs",
-    "spherical_harmonics_cbs",
-    "gaussian_filter_cbs",
     "fused_weight_loss",
     "get_batch_render_schedule_cpp",
     "get_row_render_schedule_cpp",
@@ -63,10 +59,6 @@ from .ops.fused_adam_multi_lr import fused_adam_multi_lr_step_batch, NpuFusedAda
 # The underlying aclnn kernels are A5/arch35 only; on A2/A3 builds these Python
 # wrappers still import but any C++ call will fail, so guard with has_cbs_support().
 from .ops.cube_based_splatting import cube_based_splatting
-from .ops.projection_three_dims_gaussian_fused_cbs import projection_three_dims_gaussian_fused_cbs
-from .ops.sh_preprocess_cbs import sh_preprocess as sh_preprocess_cbs
-from .ops.spherical_harmonics_cbs import spherical_harmonics as spherical_harmonics_cbs
-from .ops.gaussian_filter_cbs import gaussian_filter_cbs
 from .ops.fused_weight_loss import fused_weight_loss
 from .ops.get_batch_render_schedule import get_batch_render_schedule_cpp
 from .ops.get_row_render_schedule import get_row_render_schedule_cpp

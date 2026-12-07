@@ -28,11 +28,6 @@ set(ASCEND_OPS
     cube_based_splatting_vec
     cube_based_splatting_bwd
     gather_gauss_attrs_for_cbs
-    # CBS variants of shared-name ops whose cbs proto differs from the
-    # 3dgs baseline (renamed with a _cbs suffix to coexist in one package).
-    gaussian_filter_cbs
-    fully_fused_projection_bwd_cbs
-    sh_preprocess_bwd_cbs
 )
 
 set(ASCEND_HOST_SRC "")

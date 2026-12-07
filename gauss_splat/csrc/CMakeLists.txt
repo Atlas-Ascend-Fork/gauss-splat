@@ -14,12 +14,7 @@ else()
     ${CMAKE_CURRENT_SOURCE_DIR}/DensifySplit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/GetBatchRenderSchedule.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/GetRowRenderSchedule.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/WeightLoss.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/ProjectionThreeDimsGaussianForwardCbs.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/SphericalHarmonicsForwardCbs.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/GaussianFilterCbs.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/FullyFusedProjectionBwdCbs.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/ShPreprocessCbs.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/WeightLoss.cpp)
 endif()
 
 if(BUILD_STAGE EQUAL 2)

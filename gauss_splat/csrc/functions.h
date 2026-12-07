@@ -100,56 +100,9 @@ void fused_adam_multi_lr(std::vector<at::Tensor>& params, std::vector<at::Tensor
            std::vector<double>& lrs, double beta1, double beta2, double eps, double weight_decay, int64_t step);
 
 // ==== CBS (cube-based splatting) APIs ====
-// Migrated from cann-recipes-spatial-intelligence. Callables that collide with
-// 3dgs baseline signatures carry a `_cbs` suffix; their aclnn backends are the
-// renamed `*_cbs` kernel ops (A5/arch35 only).
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> projection_three_dims_gaussian_forward_cbs(
-    at::Tensor& means, at::Tensor& covars, at::Tensor& opacities,
-    at::Tensor& viewmats, at::Tensor& ks,
-    at::Tensor& quat, at::Tensor& scales,
-    int32_t width, int32_t height, double eps,
-    bool calc_compensations, std::string camera_model, bool is_arch35,
-    at::Tensor& means2d, at::Tensor& depths, at::Tensor& conics,
-    at::Tensor& compensations, at::Tensor& det, at::Tensor& radius, at::Tensor& covars2d);
-
-at::Tensor spherical_harmonics_forward_cbs(at::Tensor& dirs, at::Tensor& coeffs, int32_t degrees_to_use, at::Tensor& output);
-
-at::Tensor sh_preprocess_cbs(const at::Tensor& camtoworlds, const at::Tensor& means, at::Tensor& rays_d);
-
-std::tuple<at::Tensor, at::Tensor> sh_preprocess_bwd_cbs(
-    const at::Tensor& means, const at::Tensor& camtoworlds, const at::Tensor& rays_d,
-    const at::Tensor& v_rays_d, int32_t sh_degree, at::Tensor& v_means,
-    at::Tensor& v_camtoworlds);
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-gaussian_filter_cbs(const at::Tensor &means, const at::Tensor &colors, const at::Tensor &quats, const at::Tensor &scales, const at::Tensor &det, const at::Tensor &depths, const at::Tensor &means2d,
-                const at::Tensor &radius, const at::Tensor &conics, const at::Tensor &covars2d, const at::Tensor &opacities,
-                const c10::optional<at::Tensor> &compensations, const at::Tensor &vi, const at::Tensor &sigma,
-                float width, float height, float near_plane,
-                float far_plane, float if_depth_correct,
-                at::Tensor &means_culling, at::Tensor &colors_culling, at::Tensor &quats_culling,
-                at::Tensor &scales_culling, at::Tensor &means2d_culling, at::Tensor &depths_culling,
-                at::Tensor &radius_culling, at::Tensor &covars2d_culling, at::Tensor &conics_culling,
-                at::Tensor &opacities_culling, at::Tensor &vi_culling, at::Tensor &compensations_culling,
-                at::Tensor &filter_float, at::Tensor &cnt_float, at::Tensor &dense_indices, at::Tensor &proj_filter_packed);
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> fully_fused_projection_bwd_cbs(
-    const at::Tensor &means, const at::Tensor &quats, const at::Tensor &scales, const at::Tensor &conics,
-    const at::Tensor &viewmats, const at::Tensor &Ks,
-    const at::Tensor &v_means2d_culling, const at::Tensor &v_depths_culling,
-    const at::Tensor &v_conics_culling, const at::Tensor &v_colors_culling,
-    const at::Tensor &v_opacities_culling, const at::Tensor &v_vi_culling, const at::Tensor &opacities_in_culling,
-    const at::Tensor &vi_culling, const at::Tensor &sigma_culling,
-    const at::Tensor &depths_culling, const at::Tensor &compensations_or_ones,
-    const at::Tensor &dense_indices, const at::Tensor &cnt_flat,
-    int32_t dense_g, int32_t slice_count, int32_t batch_count, int32_t camera_count,
-    int32_t max_compact_count, int32_t chunk_stride, int32_t total_tasks, int32_t scalar_one,
-    int32_t feature2, int32_t feature3, int32_t feature4, int32_t view_cols, int32_t k_cols,
-    int32_t if_depth_correct, int32_t image_width, int32_t image_height, int32_t color_dims,
-    at::Tensor &v_pW, at::Tensor &v_quats, at::Tensor &v_scales, at::Tensor &v_colors, at::Tensor &v_opacities,
-    at::Tensor &dL_dvi, at::Tensor &dL_dsigma, at::Tensor &v_viewmats,
-    at::Tensor &v_ks);
+// Migrated from cann-recipes-spatial-intelligence (A5/arch35 only). Shared
+// building blocks (gaussian_filter, projection, spherical harmonics,
+// sh_preprocess) reuse the 3dgs wrappers above.
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> cube_based_splatting_stage1(at::Tensor& means2d, at::Tensor& opacity, at::Tensor& conics,
                                                          at::Tensor& covars2d, at::Tensor& cnt, at::Tensor& tile_grid, at::Tensor& colors, at::Tensor& depths, at::Tensor& gather_result, at::Tensor& tiles_per_gauss, at::Tensor& gather_valid_guass, at::Tensor& tiles_per_gauss_cumsum, int32_t image_width, int32_t image_height, int32_t tile_size, int32_t block_dim, bool use_polynomial, bool use_tighter_culling, bool use_tightest_culling);

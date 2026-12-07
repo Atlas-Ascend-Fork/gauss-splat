@@ -34,6 +34,7 @@ namespace {
 
 constexpr int32_t SF_ALPHA_MAX = 1 << 2;
 constexpr int32_t SF_GRAD_ABS = 1 << 3;
+constexpr int32_t SF_VALPHA = 1 << 4;
 
 struct InputResources {
     void* vColorDeviceAddr = nullptr;
@@ -208,14 +209,14 @@ void ReleaseInputs(InputResources& res, void* workspaceAddr, aclrtStream stream,
     aclFinalize();
 }
 
-int Execute(InputResources& res, SignalOutputs& out, int64_t supportFeatures,
-            aclrtStream stream, void** workspaceAddr, uint64_t* workspaceSize) {
+int Execute(InputResources &res, SignalOutputs &out, int64_t supportFeatures, aclrtStream stream, void **workspaceAddr,
+            uint64_t *workspaceSize, aclTensor *vAlphaTensor = nullptr, aclTensor *bgColorTensor = nullptr)
+{
     aclOpExecutor* executor;
     int ret = aclnnCalcRenderBwdClipLastidsGetWorkspaceSize(
-        res.vColorTensor, res.vDepthTensor, res.lastCumsumTensor, res.errorTensor,
-        res.gsTensor, res.tileCoordsTensor, res.offsetsTensor, res.gsIdsTensor,
-        res.lastIdsTensor, nullptr, supportFeatures, res.vGsTensor,
-        out.alphaMaxTensor, out.gradAbsTensor, workspaceSize, &executor);
+        res.vColorTensor, res.vDepthTensor, res.lastCumsumTensor, res.errorTensor, res.gsTensor, res.tileCoordsTensor,
+        res.offsetsTensor, res.gsIdsTensor, res.lastIdsTensor, bgColorTensor, vAlphaTensor, supportFeatures,
+        res.vGsTensor, out.alphaMaxTensor, out.gradAbsTensor, workspaceSize, &executor);
     if (!CHECK_RET(ret == ACL_SUCCESS)) {
         LOG_PRINT("aclnnCalcRenderBwdClipLastidsGetWorkspaceSize failed. ERROR: %d\n", ret);
         return ret;
@@ -371,6 +372,79 @@ int main() {
         return ACL_ERROR_FAILURE;
     }
     LOG_PRINT("CASE both-signals PASSED\n");
+
+
+    // Case 1b: vAlpha 非空 -> alpha 梯度路径（support_features bit4）。
+    // 单高斯/单贡献像素，解析式（vColor=vDepth=1，colors=1）：
+    //   va = dotp + vAlpha*T_K/(1-alpha) = 4 + A
+    //   vo = va*w, vw = -o*vo
+    //   vx=(c0*dx+c1*dy)*vw, vy=(c1*dx+c2*dy)*vw,
+    //   vc0=0.5*vw*dx^2, vc1=vw*dx*dy, vc2=0.5*vw*dy^2,
+    //   vcolor=vdepth=alpha*T_{i-1}=alpha
+    {
+        const float vAlphaValue = 2.0f;
+        std::vector<int64_t> vAlphaShape = {kTileNum, kNPixel};
+        std::vector<float> vAlphaHost(kTileNum * kNPixel, 0.0f);
+        vAlphaHost[0] = vAlphaValue;
+        void *vAlphaDev = nullptr;
+        aclTensor *vAlphaTensor = nullptr;
+        ret = CreateAclTensor(vAlphaHost, vAlphaShape, &vAlphaDev, aclDataType::ACL_FLOAT, &vAlphaTensor);
+        SignalOutputs vaOut;
+        bool vOk = CHECK_RET(ret == ACL_SUCCESS) && CreateSignalOutputs(vaOut, 0.0f, 0.0f) == ACL_SUCCESS;
+        if (vOk) {
+            ret = Execute(res, vaOut, SF_VALPHA, stream, &workspaceAddr, &workspaceSize, vAlphaTensor);
+            vOk = CHECK_RET(ret == ACL_SUCCESS);
+        }
+        if (vOk) {
+            aclrtSynchronizeStream(stream);
+            std::vector<float> vGs(kNGauss * 10, 0.0f);
+            CopyToHost(res.vGsDeviceAddr, vGs);
+            const double dx = 1.0, dy = 0.5;
+            const double c0 = 0.5, c1 = 0.0, c2 = 0.5, opacity = 0.5;
+            const double w = std::exp(-0.5 * (c0 * dx * dx + 2.0 * c1 * dx * dy + c2 * dy * dy));
+            const double alpha = std::min(0.999, opacity * w);
+            const double tK = 1.0 - alpha;
+            const double va = 4.0 + vAlphaValue * tK / (1.0 - alpha);
+            const double vo = va * w;
+            const double vw = -opacity * vo;
+            const double expect[10] = {(c0 * dx + c1 * dy) * vw,
+                                       (c1 * dx + c2 * dy) * vw,
+                                       0.5 * vw * dx * dx,
+                                       vw * dx * dy,
+                                       0.5 * vw * dy * dy,
+                                       vo,
+                                       alpha,
+                                       alpha,
+                                       alpha,
+                                       alpha};
+            for (int i = 0; i < 10; ++i) {
+                if (!Near(vGs[i], static_cast<float>(expect[i]), 2e-4f)) {
+                    LOG_PRINT("vAlpha vGs[%d]=%f expect=%f\n", i, vGs[i], static_cast<float>(expect[i]));
+                    vOk = false;
+                }
+            }
+            for (int i = 10; i < kNGauss * 10; ++i) {
+                if (!Near(vGs[i], 0.0f, 1e-6f))
+                    vOk = false;
+            }
+        }
+        ReleaseSignalOutputs(vaOut);
+        if (vAlphaTensor)
+            aclDestroyTensor(vAlphaTensor);
+        if (vAlphaDev)
+            aclrtFree(vAlphaDev);
+        if (workspaceAddr) {
+            aclrtFree(workspaceAddr);
+            workspaceAddr = nullptr;
+        }
+        workspaceSize = 0;
+        if (!vOk) {
+            LOG_PRINT("CASE vAlpha FAILED\n");
+            ReleaseInputs(res, workspaceAddr, stream, deviceId);
+            return ACL_ERROR_FAILURE;
+        }
+        LOG_PRINT("CASE vAlpha PASSED\n");
+    }
 
     // Case 2: mask=0 (off). Both signal buffers prefilled with sentinel 7 and
     // must stay byte-identical; vGs must match case 1.

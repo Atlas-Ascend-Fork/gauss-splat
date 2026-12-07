@@ -162,7 +162,7 @@ def _golden_rasterization(splats, cam, size, tile_size, active_sh_degree, camera
         end_index = sorted_offset[view_idx]
         sorted_gs_id = sorted_gs_ids[start_index:end_index]
 
-        cf_render_colors, cf_render_depths = calc_render(
+        cf_render_colors, cf_render_depths, _ = calc_render(
             cf_means2, inv_x_0, inv_x_1, inv_x_2, cf_opacity,
             cf_colors3, cf_depth_r, pix_coords, lb_sched, sorted_gs_id)
 

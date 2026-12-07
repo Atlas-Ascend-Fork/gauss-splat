@@ -68,6 +68,11 @@ public:
             .DataType({ge::DT_INT32})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("alpha") // 逐像素 alpha = 1 - T_K [TileNum, 1024]（float32，一等输出）
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND});
 
         // —— AICore 配置：仅 ascend950 ——
         OpAICoreConfig aicoreConfig;

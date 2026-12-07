@@ -29,6 +29,7 @@ using namespace AscendC;
 // read them; the tiling key carries the raw mask).
 static constexpr int32_t SF_ALPHA_MAX = 1 << 2;
 static constexpr int32_t SF_GRAD_ABS = 1 << 3;
+static constexpr int32_t SF_VALPHA = 1 << 4;
 
 namespace NsCalcRenderBwdClipLastids {
 
@@ -61,13 +62,11 @@ public:
     // Init — GM binding + UbBuffInit (15 partitions, size derived from layout)
     // + typed event allocation (DESIGN-BRANCH-0.md §5.1)
     // -----------------------------------------------------------------------
-    __aicore__ inline void Init(
-        GM_ADDR vColor, GM_ADDR vDepth, GM_ADDR lastCumsum, GM_ADDR error, GM_ADDR gs,
-        GM_ADDR tileCoords, GM_ADDR offsets, GM_ADDR gsIds, GM_ADDR lastIds,
-        int64_t nPixel, int64_t tileNum, int64_t nGauss,
-        int64_t offsetsLen, int64_t gsIdsLen,
-        GM_ADDR bgColor, GM_ADDR vGs, GM_ADDR alphaMax, GM_ADDR gradAbs,
-        bool calcAlphaMax, bool calcGradAbs)
+    __aicore__ inline void Init(GM_ADDR vColor, GM_ADDR vDepth, GM_ADDR lastCumsum, GM_ADDR error, GM_ADDR gs,
+                                GM_ADDR tileCoords, GM_ADDR offsets, GM_ADDR gsIds, GM_ADDR lastIds, int64_t nPixel,
+                                int64_t tileNum, int64_t nGauss, int64_t offsetsLen, int64_t gsIdsLen, GM_ADDR bgColor,
+                                GM_ADDR vAlpha, GM_ADDR vGs, GM_ADDR alphaMax, GM_ADDR gradAbs, bool calcAlphaMax,
+                                bool calcGradAbs, bool calcVAlpha)
     {
         nPixel_ = nPixel;
         tileNum_ = tileNum;
@@ -76,6 +75,7 @@ public:
         gsIdsLen_ = gsIdsLen;                           // G (spec formula gsIds.shape[0])
         calcAlphaMax_ = calcAlphaMax;
         calcGradAbs_ = calcGradAbs;
+        calcVAlpha_ = calcVAlpha;
         useBgColor_ = (bgColor != nullptr) ? 1 : 0;
         calPixel_ = MinI64(nPixel_, static_cast<int64_t>(THREAD_NUM));  // = min(nPixel, 1024)
         copyPixel_ = (calPixel_ + 7) & ~static_cast<int64_t>(7);        // 32B-aligned MTE2 element count
@@ -106,6 +106,9 @@ public:
         if (useBgColor_ != 0) {
             // bgColor 合法性由 csrc / Host Tiling 保证；此处不再静默关闭特性。
             bgColorGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(bgColor));  // [3] bg_color
+        }
+        if (calcVAlpha_) {
+            vAlphaGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(vAlpha)); // [T,P] alpha 梯度
         }
         vGsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(vGs));        // output (cleared by ZeroVGs)
         if (calcAlphaMax_) {
@@ -366,6 +369,29 @@ private:
     // -----------------------------------------------------------------------
     // Process(tileIdx) — per-tile orchestration (DESIGN-BRANCH-0.md §5.3)
     // -----------------------------------------------------------------------
+    // -----------------------------------------------------------------------
+    // LaunchBwdVF — 按编译期 (HasBg, HasVAlpha) 启动对应 VF 实例。
+    // 两路信号均关闭时，BwdSimtPixel 内的背景色 / alpha 梯度支路被完全消除，
+    // 非 mask 路径零开销。tFinal/vAlpha 指针按运行时状态在内部构造。
+    // -----------------------------------------------------------------------
+    template <bool HasBg, bool HasVAlpha>
+    __aicore__ inline void LaunchBwdVF()
+    {
+        const bool needTFinal = (useBgColor_ == 1) || (calcVAlpha_ == 1);
+        __ubuf__ float *tFinalPtr = needTFinal ? (__ubuf__ float *)tFinalUb_.GetPhyAddr() : nullptr;
+        __ubuf__ float *vAlphaPtr = calcVAlpha_ ? (__ubuf__ float *)tmpReduceUb_.GetPhyAddr() : nullptr;
+        asc_vf_call<BwdSimtCompute<VF_THREADS, HasBg, HasVAlpha>>(
+            dim3{VF_THREADS, 1, 1}, (__ubuf__ float *)tileCoordXUb_.GetPhyAddr(),
+            (__ubuf__ float *)tileCoordYUb_.GetPhyAddr(), (__ubuf__ float *)gsAttrBatchUb_.GetPhyAddr(),
+            (__ubuf__ float *)vColorDepthUb_.GetPhyAddr(), (__ubuf__ float *)lastCumsumUb_.GetPhyAddr(),
+            (__ubuf__ float *)errorUb_.GetPhyAddr(), (__ubuf__ float *)cumsumBufUb_.GetPhyAddr(),
+            (__ubuf__ int32_t *)lastIdsUb_.GetPhyAddr(), (__ubuf__ int64_t *)scalarParamsUb_.GetPhyAddr(),
+            (__ubuf__ int64_t *)gsIdsBatchUb_.GetPhyAddr(), (__ubuf__ float *)bwdAccUb_.GetPhyAddr(),
+            (__gm__ float *)vGsGm_.GetPhyAddr(), (__gm__ float *)alphaMaxGm_.GetPhyAddr(),
+            (__gm__ float *)gradAbsGm_.GetPhyAddr(), (__ubuf__ float *)bgColorUb_.GetPhyAddr(), tFinalPtr, vAlphaPtr,
+            calcAlphaMax_, calcGradAbs_);
+    }
+
     __aicore__ inline void Process(int64_t tileIdx, int64_t tileBase)
     {
         // —— 1. tile gaussian range from the tile-offset segment
@@ -408,7 +434,9 @@ private:
         // 因此不构成关位性能回退。固化前向 T_K = exp(s_K) 到独立 UB：lastCumsumUb_ 在批循环中会被逐批回退改写，
         // 直接读取会得到“中间态透射率”，导致背景色交叉项按批放大。
         // 指数在编排层每 tile 执行一次，VF 内不再逐批 expf。
-        if (useBgColor_ != 0) {
+        // needTFinal = 背景色或 alpha 梯度任一开启：二者都用前向终态 T_K。
+        const bool needTFinal = (useBgColor_ != 0) || calcVAlpha_;
+        if (needTFinal) {
             // lastCumsum 可能由 MTE2（对齐网格）或 Scalar（非对齐网格）写入：
             // MTE2→V 已在上一行 Wait；此处再补 S→V，保证 Scalar 写入对 V 可见。
             SetFlag<HardEvent::S_V>(evtSV_);
@@ -437,6 +465,17 @@ private:
             return;
         }
 
+        // —— 5b. vAlpha 载入（复用 TMP_REDUCE 槽，ReduceMax 之后空闲）——
+        // 载入点必须在 ReduceMax 之后：该槽承载 ReduceMax 的归约暂存，此处已消费完。
+        // 先 PipeBarrier<PIPE_ALL> 再 MTE2 拷贝，避免与前述 V 流水竞争；拷贝后再次
+        // barrier 使 UB 写入对后续 VF 读取可见。doc 规定的 UB 预算不变（不新增分区）。
+        if (calcVAlpha_) {
+            PipeBarrier<PIPE_ALL>();
+            LocalTensor<float> vAlphaUb = tmpReduceUb_.ReinterpretCast<float>();
+            CopyPlaneGuarded(vAlphaUb, vAlphaGm_, tileIdx * nPixel_, boundTpElems_);
+            PipeBarrier<PIPE_ALL>();
+        }
+
         // —— 6. reverse batch loop (<= 512 gaussians per batch; R2 axis: batching only
         //        changes the copy granularity, never the in-thread order) ——
         int64_t i = loopUpperBound;
@@ -459,45 +498,15 @@ private:
             SetFlag<HardEvent::S_V>(evtSV_);
             WaitFlag<HardEvent::S_V>(evtSV_);
 
-            // 编译期双实例：关位（HasBg=false）不生成任何背景色指令，保证零退化。
-            if (useBgColor_ != 0) {
-                asc_vf_call<BwdSimtCompute<VF_THREADS, true>>(dim3{VF_THREADS, 1, 1},
-                                                           (__ubuf__ float *)tileCoordXUb_.GetPhyAddr(),
-                                                           (__ubuf__ float *)tileCoordYUb_.GetPhyAddr(),
-                                                           (__ubuf__ float *)gsAttrBatchUb_.GetPhyAddr(),
-                                                           (__ubuf__ float *)vColorDepthUb_.GetPhyAddr(),
-                                                           (__ubuf__ float *)lastCumsumUb_.GetPhyAddr(),
-                                                           (__ubuf__ float *)errorUb_.GetPhyAddr(),
-                                                           (__ubuf__ float *)cumsumBufUb_.GetPhyAddr(),
-                                                           (__ubuf__ int32_t *)lastIdsUb_.GetPhyAddr(),
-                                                           (__ubuf__ int64_t *)scalarParamsUb_.GetPhyAddr(),
-                                                           (__ubuf__ int64_t *)gsIdsBatchUb_.GetPhyAddr(),
-                                                           (__ubuf__ float *)bwdAccUb_.GetPhyAddr(),
-                                                           (__gm__ float *)vGsGm_.GetPhyAddr(),
-                                                           (__gm__ float *)alphaMaxGm_.GetPhyAddr(),
-                                                           (__gm__ float *)gradAbsGm_.GetPhyAddr(),
-                                                           (__ubuf__ float *)bgColorUb_.GetPhyAddr(),
-                                                           (__ubuf__ float *)tFinalUb_.GetPhyAddr(),
-                                                           calcAlphaMax_, calcGradAbs_);
+            // 按 (useBgColor_, calcVAlpha_) 的 == 判定选择已编译好的 VF 实例。
+            if (useBgColor_ == 0 && calcVAlpha_ == 0) {
+                LaunchBwdVF<false, false>();
+            } else if (useBgColor_ == 0 && calcVAlpha_ == 1) {
+                LaunchBwdVF<false, true>();
+            } else if (useBgColor_ == 1 && calcVAlpha_ == 0) {
+                LaunchBwdVF<true, false>();
             } else {
-                asc_vf_call<BwdSimtCompute<VF_THREADS, false>>(dim3{VF_THREADS, 1, 1},
-                                                            (__ubuf__ float *)tileCoordXUb_.GetPhyAddr(),
-                                                            (__ubuf__ float *)tileCoordYUb_.GetPhyAddr(),
-                                                            (__ubuf__ float *)gsAttrBatchUb_.GetPhyAddr(),
-                                                            (__ubuf__ float *)vColorDepthUb_.GetPhyAddr(),
-                                                            (__ubuf__ float *)lastCumsumUb_.GetPhyAddr(),
-                                                            (__ubuf__ float *)errorUb_.GetPhyAddr(),
-                                                            (__ubuf__ float *)cumsumBufUb_.GetPhyAddr(),
-                                                            (__ubuf__ int32_t *)lastIdsUb_.GetPhyAddr(),
-                                                            (__ubuf__ int64_t *)scalarParamsUb_.GetPhyAddr(),
-                                                            (__ubuf__ int64_t *)gsIdsBatchUb_.GetPhyAddr(),
-                                                            (__ubuf__ float *)bwdAccUb_.GetPhyAddr(),
-                                                            (__gm__ float *)vGsGm_.GetPhyAddr(),
-                                                            (__gm__ float *)alphaMaxGm_.GetPhyAddr(),
-                                                            (__gm__ float *)gradAbsGm_.GetPhyAddr(),
-                                                            (__ubuf__ float *)bgColorUb_.GetPhyAddr(),
-                                                            (__ubuf__ float *)tFinalUb_.GetPhyAddr(),
-                                                            calcAlphaMax_, calcGradAbs_);
+                LaunchBwdVF<true, true>();
             }
             PipeBarrier<PIPE_ALL>();                     // batch isolation: VF writes -> next batch MTE2 reads
             i = batchStart - 1;
@@ -541,6 +550,7 @@ private:
     GlobalTensor<int64_t> gsIdsGm_;
     GlobalTensor<int32_t> lastIdsGm_;
     GlobalTensor<float> bgColorGm_;    // [3] 背景色（可选输入；未置位时不绑定）
+    GlobalTensor<float> vAlphaGm_;     // [T,P] alpha 梯度（可选输入；未置位时不绑定）
     GlobalTensor<float> vGsGm_;
 
     // UB single buffer + partitions (DESIGN-BRANCH-0 §4 table)
@@ -563,6 +573,7 @@ private:
     GlobalTensor<float> alphaMaxGm_;
     GlobalTensor<float> gradAbsGm_;
     int32_t useBgColor_ = 0;            // 1 = 可选背景色存在
+    bool calcVAlpha_ = false;           // support_features bit4：vAlpha 梯度入口
     bool calcAlphaMax_ = false;         // support_features bit2
     bool calcGradAbs_ = false;          // support_features bit3
 };
@@ -583,11 +594,12 @@ private:
 // SyncAll prologue — the output is exactly zero (host short-circuits BlockDim=1,
 // HostTiling.md §5; the single block's SyncAll is a trivial one-block barrier).
 // ===========================================================================
-extern "C" __global__ __aicore__ void calc_render_bwd_clip_lastids(
-    GM_ADDR vColor, GM_ADDR vDepth, GM_ADDR lastCumsum, GM_ADDR error, GM_ADDR gs,
-    GM_ADDR tileCoords, GM_ADDR offsets, GM_ADDR gsIds, GM_ADDR lastIds,
-    GM_ADDR bgColor, GM_ADDR vGs, GM_ADDR alphaMax, GM_ADDR gradAbs,
-    GM_ADDR workspace, GM_ADDR tiling)
+extern "C" __global__ __aicore__ void calc_render_bwd_clip_lastids(GM_ADDR vColor, GM_ADDR vDepth, GM_ADDR lastCumsum,
+                                                                   GM_ADDR error, GM_ADDR gs, GM_ADDR tileCoords,
+                                                                   GM_ADDR offsets, GM_ADDR gsIds, GM_ADDR lastIds,
+                                                                   GM_ADDR bgColor, GM_ADDR vAlpha, GM_ADDR vGs,
+                                                                   GM_ADDR alphaMax, GM_ADDR gradAbs, GM_ADDR workspace,
+                                                                   GM_ADDR tiling)
 {
     // AIV (AI Vector) only task type (baseline-consistent entry; no
     // REGISTER_NONE_TILING / GET_TILING_DATA_WITH_STRUCT — see below).
@@ -637,11 +649,10 @@ extern "C" __global__ __aicore__ void calc_render_bwd_clip_lastids(
         *(reinterpret_cast<__gm__ int32_t*>(tilingPtr + 56));
     const bool calcAlphaMax = (supportFeatures & SF_ALPHA_MAX) != 0;
     const bool calcGradAbs = (supportFeatures & SF_GRAD_ABS) != 0;
-    op.Init(vColor, vDepth, lastCumsum, error, gs,
-            tileCoords, offsets, gsIds, lastIds,
-            nPixelTiling, tileNumTiling, nGaussTiling,
-            offsetsLenTiling, gsIdsLen, bgColor, vGs, alphaMax, gradAbs,
-            calcAlphaMax, calcGradAbs);
+    const bool calcVAlpha = (supportFeatures & SF_VALPHA) != 0;
+    op.Init(vColor, vDepth, lastCumsum, error, gs, tileCoords, offsets, gsIds, lastIds, nPixelTiling, tileNumTiling,
+            nGaussTiling, offsetsLenTiling, gsIdsLen, bgColor, vAlpha, vGs, alphaMax, gradAbs, calcAlphaMax,
+            calcGradAbs, calcVAlpha);
 
     // —— vGs kernel-side zero init (file-header VGS ZERO INIT note): the spec
     //    output semantics are vGs = 0 + Σ contributions (golden np.zeros +

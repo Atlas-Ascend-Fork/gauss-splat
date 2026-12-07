@@ -127,7 +127,7 @@ means2d, depths, conics, opacities, radius, covars2d, colors, cnt, proj_filter, 
 
 ### 3. calc_render
 
-**Function**: Calculates Gaussian Splatting rendering, performing alpha blending and depth computation.
+**Function**: Calculates Gaussian Splatting rendering, performing alpha blending and depth computation. The A5 `clip_lastids` backend also returns a per-pixel `alpha`.
 
 **Location**: `gauss_splat.calc_render`
 
@@ -145,24 +145,25 @@ This function processes one camera in one batch at a time. `N` is the number of 
 - `tile_coords` (Tensor): Tile coordinates, shape (tileNum, 2, nPixel)
 - `offsets` (Tensor): Offsets, shape(vectorCnt + (TileNum * 2))
 - `sorted_gs_ids` (Tensor): Sorted Gaussian point IDs, shape (totalGauss)
-- `bg_color` (Tensor, optional): background RGB, shape (3,), float32; None disables it (A5 `clip_lastids` only). Passing `bg_color` enables background blending. It must be on the same device as the inputs. If it has `requires_grad=True`, backward returns `dL/dbg = Σ T_K·v_color`; whether to optimize it is managed by the caller.
+- `bg_color` (Tensor, optional): background RGB, shape (3,), float32; None disables it. `calc_render` only supports the A5 `clip_lastids` backend. Passing `bg_color` enables background blending. It must be on the same device as the inputs. If it has `requires_grad=True`, backward returns `dL/dbg = Σ T_K·v_color`; whether to optimize it is managed by the caller.
 - `rast_ctx` (RastCtx, optional): rasterization context, created automatically by default. On A5 `clip_lastids`, `alpha_max`/`grad_abs` are not returned by the function; they are written into `rast_ctx`:
   - First tell it which signals you want with `prealloc_if_need(..., OutputConfig(alpha_max_enable=..., grad_abs_enable=...))`: pass `alpha_max_enable=True` for `alpha_max`, `grad_abs_enable=True` for `grad_abs`, and `False` to skip.
   - Backward writes only the buffers you asked for; skipped ones stay `None` and are not computed.
   - Before writing, `CalcRender.backward` clears the buffers for you.
   - Prefer turning both on or both off. If only one is on, `info` only has that one, and projection's signal remap needs both, so it will not run.
   - If you bypass `calc_render` and call the low-level aclnn operator directly, clear the buffers yourself and pass `support_features` yourself.
-  - Non-A5 or non-`clip_lastids` backends do not produce these signals.
+  - `calc_render` only supports the A5 `clip_lastids` backend; other backends raise an error.
 
 > On A5 `clip_lastids`, the forward pass requires `nPixel=1024` (third dim of `tile_coords`).
 
-**Return Values**:
+**Return Values** (3-tuple): `color, depth, alpha = calc_render(...)`
 
-- If `depths` is provided:
-  - `color` (Tensor): Rendered color image, shape (3, tileNum, nPixel)
-  - `depth` (Tensor): Rendered depth image, shape (1, tileNum, nPixel)
-- If `depths` is not provided:
-  - `color` (Tensor): Rendered color image, shape (3, tileNum, nPixel)
+- `color` (Tensor): rendered color, shape (3, tileNum, nPixel)
+- `depth` (Tensor | None): rendered depth, shape (1, tileNum, nPixel); `None` when `depths` is not provided
+- `alpha` (Tensor | None): per-pixel `alpha = 1 - T_K`, shape (tileNum, nPixel); `None` for `clip_gsids` (A2/A3)
+
+> With A5 `clip_lastids`, alpha is returned by the same forward pass as the color, and backward can receive `∂L/∂alpha` (via the optional `vAlpha` input underneath); `clip_gsids` has no alpha.
+> Empty tiles have `alpha == 0` (`T_K = 1`). `Rasterizer.rasterize` still returns `(colors, depths, alphas, meta)`.
 
 > The densification signals are not return values; they are written into the `rast_ctx` buffers: `alpha_max` is the maximum blending weight `max(α·T)` over covered pixels, and `grad_abs` is `(Σ|∂L/∂μ_x|, Σ|∂L/∂μ_y|)`, organized as `[B,C,N]`/`[B,C,2,N]` for strategies such as `DensifyLongAxisSplitStrategy`.
 >
@@ -174,13 +175,13 @@ This function processes one camera in one batch at a time. `N` is the number of 
 
 ```python
 b, c = 0, 0  # pix_coords, lb_sched and sorted_gs_id must match this view
-render_colors, render_depths = gauss_splat.calc_render(
+render_colors, render_depths, render_alpha = gauss_splat.calc_render(
     means2d[b, c], conics[b, c, 0], conics[b, c, 1], conics[b, c, 2],
     opacities[b, c], colors[b, c], depths[b, c].unsqueeze(0),
     pix_coords, lb_sched, sorted_gs_id
 )
 # Optional background color (A5): passing bg_color enables it
-render_colors_bg, render_depths_bg = gauss_splat.calc_render(
+render_colors_bg, render_depths_bg, render_alpha_bg = gauss_splat.calc_render(
     means2d[b, c], conics[b, c, 0], conics[b, c, 1], conics[b, c, 2],
     opacities[b, c], colors[b, c], depths[b, c].unsqueeze(0),
     pix_coords, lb_sched, sorted_gs_id,
@@ -190,7 +191,7 @@ render_colors_bg, render_depths_bg = gauss_splat.calc_render(
 from gauss_splat.ops.rast_ctx import RastCtx, OutputConfig
 rast_ctx = RastCtx()
 rast_ctx.prealloc_if_need(1, 1, means2d.shape[-1], means2d.device, OutputConfig(alpha_max_enable=True, grad_abs_enable=True))
-render_colors, render_depths = gauss_splat.calc_render(
+render_colors, render_depths, render_alpha = gauss_splat.calc_render(
     means2d[b, c], conics[b, c, 0], conics[b, c, 1], conics[b, c, 2],
     opacities[b, c], colors[b, c], depths[b, c].unsqueeze(0),
     pix_coords, lb_sched, sorted_gs_id, None, rast_ctx

@@ -37,9 +37,8 @@ using namespace AscendC;
 
 // 单 buffer UB 布局总字节数（DESIGN-BRANCH-0.md §4 逐段字节账合计；
 // InitBuffer 按 120KB 全额申请，本常量仅作容量校验口径）。
-// bg_color 特性复用既有 4KB Exp 保留位（36864B）存放背景色，布局合计保持 60640B
-// （UB 零增长）。
-constexpr uint32_t UB_LAYOUT_BYTES = 60640;
+// bg_color 特性复用既有 4KB Exp 保留位（36864B）存放背景色；alpha 追加 4KB。
+constexpr uint32_t UB_LAYOUT_BYTES = 64736;
 
 // =============================================================================
 // CalcRenderFwdClipLastidsKernel — SIMD 侧编排类（单 buffer，无 ping-pong；像素级
@@ -50,23 +49,20 @@ class CalcRenderFwdClipLastidsKernel {
 public:
     __aicore__ inline CalcRenderFwdClipLastidsKernel() {}
 
-    __aicore__ inline void Init(GM_ADDR gs, GM_ADDR tileCoords, GM_ADDR offsets,
-                                GM_ADDR gsIds, GM_ADDR bgColor, GM_ADDR color, GM_ADDR depth,
-                                GM_ADDR lastCumsum, GM_ADDR error, GM_ADDR lastIds,
-                                const CalcRenderFwdClipLastidsTilingData* tilingData, TPipe* pipe);
+    __aicore__ inline void Init(GM_ADDR gs, GM_ADDR tileCoords, GM_ADDR offsets, GM_ADDR gsIds, GM_ADDR bgColor,
+                                GM_ADDR color, GM_ADDR depth, GM_ADDR lastCumsum, GM_ADDR error, GM_ADDR lastIds,
+                                GM_ADDR alpha, const CalcRenderFwdClipLastidsTilingData *tilingData, TPipe *pipe);
     __aicore__ inline void loopProcess();                // 跨核步进分区调度（§3，Task 30 golden 覆盖语义）
     __aicore__ inline void Finish();                     // 末事件令牌消化（事件配对平衡）
 
 private:
     __aicore__ inline void UbBuffInit(TPipe* pipe);      // 单 buffer UB 布局（T4）
     __aicore__ inline void Process(int64_t tileIdx);     // 逐 tile 阶段化流水线（§5）
-    __aicore__ inline void CopyOutTile(GlobalTensor<float>& colorRGm,
-                                       GlobalTensor<float>& colorGGm,
-                                       GlobalTensor<float>& colorBGm,
-                                       GlobalTensor<float>& depthGm,
-                                       GlobalTensor<float>& lastCumsumGm,
-                                       GlobalTensor<float>& errorGm,
-                                       GlobalTensor<int32_t>& lastIdsGm);      // 五路写回（§8）
+    __aicore__ inline void CopyOutTile(GlobalTensor<float> &colorRGm, GlobalTensor<float> &colorGGm,
+                                       GlobalTensor<float> &colorBGm, GlobalTensor<float> &depthGm,
+                                       GlobalTensor<float> &lastCumsumGm, GlobalTensor<float> &errorGm,
+                                       GlobalTensor<int32_t> &lastIdsGm,
+                                       GlobalTensor<float> &alphaGm); // 六路写回（§8）
 
     // ===== 标量状态 =====
     int64_t vecIdx_;            // 核逻辑号 = GetBlockIdx()*GetSubBlockNum() + GetSubBlockIdx()
@@ -102,6 +98,7 @@ private:
     GlobalTensor<float> lastCumsumGm_;    // [TileNum, 1024]
     GlobalTensor<float> errorGm_;         // [TileNum, 1024]
     GlobalTensor<int32_t> lastIdsGm_;     // [TileNum, 1024]（替代基线 gsClipIndex/alphaClipIndex，T2）
+    GlobalTensor<float> alphaGm_;         // [TileNum, 1024] 逐像素 alpha = 1 - T_K（一等输出）
     // ===== UB 区段基址（单 buffer，TBuf VECCALC 统一划分，布局表见 UbBuffInit 注释）=====
     LocalTensor<float> tileCoordX_;       // 1024 像素 X 坐标
     LocalTensor<float> tileCoordY_;       // 1024 像素 Y 坐标
@@ -112,6 +109,7 @@ private:
     LocalTensor<float> lastCumsum_;       // ln 域累积透射率 s = Σ ln(1−α)
     LocalTensor<float> error_;            // Kahan 补偿误差累加器
     LocalTensor<int32_t> lastIds_;        // 逐像素最后贡献高斯全局索引
+    LocalTensor<float> alpha_;            // 逐像素 alpha = 1 - T_K（批循环后按 tile 计算一次）
     LocalTensor<uint8_t> doneMaskUb_;     // per-pixel done（跨 VF 调用持久化）
     LocalTensor<int64_t> scalarParamsUb_; // 5×int64：prevOffset/currOffset/nPixel/calPixel/batchSize
     LocalTensor<float> bgColorUb_;        // [3] 背景色（复用原 Exp 保留位，4KB 槽，32B 对齐）
@@ -129,11 +127,10 @@ private:
 // -----------------------------------------------------------------------------
 // Init — GM 绑定 / 核号 / 事件 / TilingData 消费（Kernel.md §4）
 // -----------------------------------------------------------------------------
-__aicore__ inline void CalcRenderFwdClipLastidsKernel::Init(GM_ADDR gs, GM_ADDR tileCoords, GM_ADDR offsets,
-                                                     GM_ADDR gsIds, GM_ADDR bgColor, GM_ADDR color, GM_ADDR depth,
-                                                     GM_ADDR lastCumsum, GM_ADDR error, GM_ADDR lastIds,
-                                                     const CalcRenderFwdClipLastidsTilingData* tilingData,
-                                                     TPipe* pipe)
+__aicore__ inline void
+CalcRenderFwdClipLastidsKernel::Init(GM_ADDR gs, GM_ADDR tileCoords, GM_ADDR offsets, GM_ADDR gsIds, GM_ADDR bgColor,
+                                     GM_ADDR color, GM_ADDR depth, GM_ADDR lastCumsum, GM_ADDR error, GM_ADDR lastIds,
+                                     GM_ADDR alpha, const CalcRenderFwdClipLastidsTilingData *tilingData, TPipe *pipe)
 {
     // ===== 核号（vecNum 以 TilingData.blockDim 为准，与 host SetBlockDim / offsets
     //       第一段长度同源同值，T7；AIV-only 下 GetBlockNum 与 blockDim 一致）=====
@@ -182,6 +179,7 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Init(GM_ADDR gs, GM_ADDR 
     lastCumsumGm_.SetGlobalBuffer((__gm__ float *)lastCumsum);
     errorGm_.SetGlobalBuffer((__gm__ float *)error);
     lastIdsGm_.SetGlobalBuffer((__gm__ int32_t *)lastIds);                 // 替代基线双 clip 数组（T2）
+    alphaGm_.SetGlobalBuffer((__gm__ float *)alpha);                       // [TileNum, 1024] alpha 一等输出
 
     // ===== 跨 tile 串行点预置令牌（单 buffer MTE3_MTE2 配对纪律：Init 预置 1 枚，
     //       每 tile 阶段 1 Wait 消费 + CopyOut 末 Set 补充，Finish 消化末枚/空载枚）=====
@@ -237,7 +235,8 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::UbBuffInit(TPipe* pipe)
     gsIdsBatchUb_  = ub[58432].ReinterpretCast<int64_t>(); // 58432B，2KB：256×int64
     tileDoneUb_    = ub[60480].ReinterpretCast<uint8_t>();// 60480B，32B 槽（1 有效）：tile-done 标志
     warpReduceUb_  = ub[60512].ReinterpretCast<int32_t>();// 60512B，128B：32 warp × int32 归约暂存
-    // 合计 60640B ≈ 59.2KB ≤ 120KB 可用 UB（T4；背景色复用 Exp 保留位，UB 零增长）
+    alpha_ = ub[60640].ReinterpretCast<float>();          // 60640B，4KB：逐像素 alpha = 1 - T_K
+    // 合计 64736B ≈ 63.2KB ≤ 120KB 可用 UB（T4；alpha 追加 4KB，其余复用既有布局）
 }
 
 // -----------------------------------------------------------------------------
@@ -303,6 +302,7 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
     GlobalTensor<float> tileLastCumsumGm = lastCumsumGm_[tileIdx * nPixel_];
     GlobalTensor<float> tileErrorGm  = errorGm_[tileIdx * nPixel_];
     GlobalTensor<int32_t> tileLastIdsGm = lastIdsGm_[tileIdx * nPixel_];
+    GlobalTensor<float> tileAlphaGm = alphaGm_[tileIdx * nPixel_];
 
     // ===== 阶段 1：载像素坐标（MTE2；上一 tile 写回完成后再启动，单 buffer 跨 tile
     //       串行点 §6——Wait 消费 Init 预置令牌（首 tile）或上一 tile CopyOut 末 Set）=====
@@ -325,6 +325,7 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
 #endif
     Duplicate(error_, (float)0.0, (int32_t)calPixel_);
     Duplicate(lastIds_, (int32_t)0, (int32_t)calPixel_);         // 无贡献像素为 0（Interface.md）
+    Duplicate(alpha_, (float)0.0, (int32_t)calPixel_);           // 空 tile alpha == 0（T_K = 1）
     Duplicate(doneMaskUb_, (uint8_t)0, (int32_t)calPixel_);      // per-pixel done 复位（批界不复位）
 
     // ===== 阶段 3：空 tile 快速路径（P1）——不进高斯循环，直接写回全零
@@ -342,8 +343,8 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
         }
         SetFlag<HardEvent::V_MTE3>(vMte3Id_);
         WaitFlag<HardEvent::V_MTE3>(vMte3Id_);
-        CopyOutTile(tileColorRGm, tileColorGGm, tileColorBGm, tileDepthGm,
-                    tileLastCumsumGm, tileErrorGm, tileLastIdsGm);
+        CopyOutTile(tileColorRGm, tileColorGGm, tileColorBGm, tileDepthGm, tileLastCumsumGm, tileErrorGm, tileLastIdsGm,
+                    tileAlphaGm);
         return;
     }
 
@@ -462,7 +463,16 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
             pixOutRPtr, pixOutGPtr, pixOutBPtr, lastCumsumPtr, bgColorPtr, calPixel_);
     }
 
-    // ===== 阶段 5：五路写回（V → MTE3，§8）=====
+    // ===== 阶段 4.6：alpha 计算（每 tile 一次，批循环结束后）=====
+    // lastCumsum_ 已被批循环回退改写为 s_K，此处按 tile 计算一次 alpha = 1 - T_K。
+    // 必须在批循环之外（批内 lastCumsum_ 为非终态，按批计算会得到中间态 alpha）。
+    {
+        __ubuf__ float *lastCumsumPtr = (__ubuf__ float *)lastCumsum_.GetPhyAddr();
+        __ubuf__ float *alphaPtr = (__ubuf__ float *)alpha_.GetPhyAddr();
+        asc_vf_call<FwdAlphaOut>(AscendC::Simt::Dim3(THREAD_NUM), lastCumsumPtr, alphaPtr, calPixel_);
+    }
+
+    // ===== 阶段 5：六路写回（V → MTE3，§8）=====
     // error 输出 = Kahan 补偿项数学真值 0（spec.yaml math_semantics.formula：
     // error = np.zeros(...)，精确算术下补偿项恒零；golden.py:133 逐像素与 0 比对，
     // stat_rel_err 对零 golden 的有效容差仅 ~1e-10，fp32 残差不可暴露）。error_ 区段
@@ -471,8 +481,8 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
     Duplicate(error_, (float)0.0, (int32_t)calPixel_);
     SetFlag<HardEvent::V_MTE3>(vMte3Id_);
     WaitFlag<HardEvent::V_MTE3>(vMte3Id_);
-    CopyOutTile(tileColorRGm, tileColorGGm, tileColorBGm, tileDepthGm,
-                tileLastCumsumGm, tileErrorGm, tileLastIdsGm);
+    CopyOutTile(tileColorRGm, tileColorGGm, tileColorBGm, tileDepthGm, tileLastCumsumGm, tileErrorGm, tileLastIdsGm,
+                tileAlphaGm);
 }
 
 // -----------------------------------------------------------------------------
@@ -481,13 +491,11 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
 // tile 早停 P4 不跳过写回）；末尾 SetFlag<MTE3_MTE2> 为跨 tile 串行点补充令牌
 // （写回完成才允许下一 tile 覆写单 buffer，§6）。
 // -----------------------------------------------------------------------------
-__aicore__ inline void CalcRenderFwdClipLastidsKernel::CopyOutTile(GlobalTensor<float>& colorRGm,
-                                                            GlobalTensor<float>& colorGGm,
-                                                            GlobalTensor<float>& colorBGm,
-                                                            GlobalTensor<float>& depthGm,
-                                                            GlobalTensor<float>& lastCumsumGm,
-                                                            GlobalTensor<float>& errorGm,
-                                                            GlobalTensor<int32_t>& lastIdsGm)
+__aicore__ inline void
+CalcRenderFwdClipLastidsKernel::CopyOutTile(GlobalTensor<float> &colorRGm, GlobalTensor<float> &colorGGm,
+                                            GlobalTensor<float> &colorBGm, GlobalTensor<float> &depthGm,
+                                            GlobalTensor<float> &lastCumsumGm, GlobalTensor<float> &errorGm,
+                                            GlobalTensor<int32_t> &lastIdsGm, GlobalTensor<float> &alphaGm)
 {
     DataCopy(colorRGm[0],     pixOutR_,    calPixel_);   // R 平面 tile 行（三平面分存单张量）
     DataCopy(colorGGm[0],     pixOutG_,    calPixel_);   // G 平面
@@ -496,6 +504,7 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::CopyOutTile(GlobalTensor<
     DataCopy(lastCumsumGm[0], lastCumsum_, calPixel_);   // ln 域累积透射率 s_K
     DataCopy(errorGm[0],      error_,     calPixel_);    // Kahan 补偿项（数学真值 0，阶段 5 写回前清零）
     DataCopy(lastIdsGm[0],    lastIds_,   calPixel_);    // int32 逐像素最后贡献索引（T2）
+    DataCopy(alphaGm[0], alpha_, calPixel_);             // 逐像素 alpha = 1 - T_K（一等输出）
     SetFlag<HardEvent::MTE3_MTE2>(mte3Mte2Id_);          // 跨 tile 串行点（§6）
 }
 
@@ -504,10 +513,11 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::CopyOutTile(GlobalTensor<
 // 签名顺序一致；SIMT 单分支无模板分发，入口为单实例直通；workspace = 0 占位形参
 // 不消费）。TPipe 必须在 kernel 入口声明、经指针传入（T6：UB bus error 264 修复）。
 // -----------------------------------------------------------------------------
-extern "C" __global__ __aicore__ void calc_render_fwd_clip_lastids(
-    GM_ADDR gs, GM_ADDR tileCoords, GM_ADDR offsets, GM_ADDR gsIds, GM_ADDR bgColor,
-    GM_ADDR color, GM_ADDR depth, GM_ADDR lastCumsum, GM_ADDR error,
-    GM_ADDR lastIds, GM_ADDR workspace, GM_ADDR tiling)
+extern "C" __global__ __aicore__ void calc_render_fwd_clip_lastids(GM_ADDR gs, GM_ADDR tileCoords, GM_ADDR offsets,
+                                                                   GM_ADDR gsIds, GM_ADDR bgColor, GM_ADDR color,
+                                                                   GM_ADDR depth, GM_ADDR lastCumsum, GM_ADDR error,
+                                                                   GM_ADDR lastIds, GM_ADDR alpha, GM_ADDR workspace,
+                                                                   GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);   // 纯 AIV（SIMT asc_simt/VF），无 Cube
     SetAtomicNone();                                  // 无原子写（核间 tile 互斥分区）
@@ -521,7 +531,7 @@ extern "C" __global__ __aicore__ void calc_render_fwd_clip_lastids(
         return;
     }
     CalcRenderFwdClipLastidsKernel op;
-    op.Init(gs, tileCoords, offsets, gsIds, bgColor,
-            color, depth, lastCumsum, error, lastIds, &tilingData, &pipe);
+    op.Init(gs, tileCoords, offsets, gsIds, bgColor, color, depth, lastCumsum, error, lastIds, alpha, &tilingData,
+            &pipe);
     op.loopProcess();
 }

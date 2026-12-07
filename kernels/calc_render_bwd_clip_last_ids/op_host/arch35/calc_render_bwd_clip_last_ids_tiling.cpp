@@ -63,8 +63,11 @@ constexpr size_t SHAPE_IDX_TILE_COORDS = 5U; // tileCoords [T, 2, P]
 constexpr size_t SHAPE_IDX_OFFSETS = 6U;     // offsets    [S]
 constexpr size_t SHAPE_IDX_GSIDS = 7U;       // gsIds      [G]
 constexpr size_t SHAPE_IDX_BG_COLOR = 9U;     // bgColor [3]（可选，bg_color 特性）
+constexpr size_t SHAPE_IDX_VALPHA = 10U;      // vAlpha [T,P]（可选，alpha 梯度入口）
 
 static constexpr size_t SUPPORT_FEATURES_INDEX = 0U;
+// support_features 位定义（与 kernel / csrc 一致）：bit4 = vAlpha 存在。
+constexpr uint32_t SF_VALPHA_BIT = 1U << 4;
 
 
 // DCache 预留（字节）：ubSize > DCACHE_SIZE 时可用 UB = ubSize − 64KB
@@ -249,6 +252,27 @@ static ge::graphStatus TilingFuncCalcRenderBwdClipLastids(gert::TilingContext* c
         }
     }
 
+    // ===== alpha 梯度：可选输入 vAlpha 直接决定是否启用 =====
+    // Python 包装层已把 [1,T,P] reshape 为 [T,P]，宿主侧按 [T,P] 校验。
+    bool hasVAlpha = false;
+    {
+        const gert::StorageShape *vAlphaShape = context->GetOptionalInputShape(SHAPE_IDX_VALPHA);
+        if (vAlphaShape != nullptr) {
+            const auto &sh = vAlphaShape->GetStorageShape();
+            if (sh.GetDimNum() != 2U || sh.GetDim(0) != tileNum || sh.GetDim(1) != nPixel) {
+                OP_LOGE(context->GetNodeName(), "vAlpha shape must be [T,P]");
+                return ge::GRAPH_FAILED;
+            }
+            const auto *vAlphaDesc = context->GetOptionalInputDesc(SHAPE_IDX_VALPHA);
+            OP_CHECK_NULL_WITH_CONTEXT(context, vAlphaDesc);
+            if (vAlphaDesc->GetDataType() != ge::DT_FLOAT) {
+                OP_LOGE(context->GetNodeName(), "vAlpha dtype must be FLOAT");
+                return ge::GRAPH_FAILED;
+            }
+            hasVAlpha = true;
+        }
+    }
+
     // ===== 多核切分（HostTiling.md §5：仅核数决策）=====
     // 空 Tensor（T=0 或 N=0）→ BlockDim=1 空转兜底；正常路径 = aivNum
     // （核间任务分配数据驱动于 offsets 调度表，与 tileNum 无关）.
@@ -272,6 +296,13 @@ static ge::graphStatus TilingFuncCalcRenderBwdClipLastids(gert::TilingContext* c
         if (maskPtr != nullptr) {
             support_features = static_cast<uint32_t>(*maskPtr);
         }
+    }
+    if (hasVAlpha) {
+        support_features |= SF_VALPHA_BIT; // 通知 kernel 启用 vAlpha 梯度路径
+    } else {
+        // 输入缺失时必须清除该位：否则直接调用 aclnn 的调用方若误置 bit4，
+        // kernel 会把 nullptr 绑定为 vAlpha 并从空地址拷贝（可能触发异常）。
+        support_features &= ~SF_VALPHA_BIT;
     }
 
     // ===== signal output shape contract =====

@@ -443,6 +443,7 @@ class Rasterizer:
 
         render_colors = []
         render_depths = []
+        render_alphas = []
         for _batch_id in range(0, B):
             for _cam_view in range(0, C):
                 gs_tuple = means2d, colors, opacities, conics
@@ -462,7 +463,7 @@ class Rasterizer:
                 sorted_gs_id = sorted_gs_ids[start_index:end_index]
                 lb_sched = lb_sched_tensor[_batch_id, _cam_view, :]
 
-                cf_render_colors, cf_render_depths = calc_render(
+                cf_render_colors, cf_render_depths, cf_render_alpha = calc_render(
                     cf_means2,
                     inv_x_0,
                     inv_x_1,
@@ -485,11 +486,22 @@ class Rasterizer:
                 cf_render_depths = self.tile2image(
                     cf_render_depths.permute(1, 2, 0), height, width
                 )
+                # alpha [T, P] -> [1, T, P] -> tile2image [1, H, W] -> [H, W, 1]
+                # clip_gsids (A2/A3) 没有 alpha 输出，此时保持 None。
+                if cf_render_alpha is not None:
+                    cf_render_alpha = cf_render_alpha.unsqueeze(-1).permute(2, 0, 1)
+                    cf_render_alpha = self.tile2image(cf_render_alpha, height, width)
+                    cf_render_alpha = cf_render_alpha.permute(1, 2, 0)
 
                 render_colors.append(cf_render_colors.permute(1, 2, 0))
                 render_depths.append(cf_render_depths.permute(1, 2, 0))
+                render_alphas.append(cf_render_alpha)
         render_colors = torch.stack(render_colors)
         render_depths = torch.stack(render_depths)
+        if all(a is not None for a in render_alphas):
+            render_alphas = torch.stack(render_alphas).clamp(0.0, 1.0)
+        else:
+            render_alphas = None
 
         gaussian_ids = None
         if C == 1 and rast_ctx.features.use_arch35:
@@ -513,7 +525,7 @@ class Rasterizer:
             _pm = _sample_mask_2d.repeat_interleave(_ts, 0).repeat_interleave(_ts, 1)
             meta["tile_sample_mask"] = _pm[:height, :width]
             meta["tile_sample_ratio_eff"] = _ratio_eff
-        return render_colors, render_depths, None, meta
+        return render_colors, render_depths, render_alphas, meta
 
     def _sample_tiles(self, tile_sums_3d, tile_sample_ratio):
         # Tile-overlap sampling: keep a rotating subset of tiles per step.

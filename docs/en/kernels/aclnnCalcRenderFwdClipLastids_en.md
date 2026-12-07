@@ -15,7 +15,7 @@
 
 ## Function Description
 
-- Interface function: `calc_render_fwd_clip_last_ids` calculates the forward pass of SIMT rendering. For each pixel it performs alpha blending accumulation over Gaussian spheres in depth-sorted order, outputs the color and depth, and saves the intermediate results (`lastCumsum`, `error`, `lastIds`) required by the backward pass. This operator is used in pairs with `calc_render_bwd_clip_last_ids`.
+- Interface function: `calc_render_fwd_clip_last_ids` calculates the forward pass of SIMT rendering. For each pixel it performs alpha blending accumulation over Gaussian spheres in depth-sorted order, outputs the color, depth, and per-pixel `alpha`, and saves the intermediate results (`lastCumsum`, `error`, `lastIds`) required by the backward pass. This operator is used in pairs with `calc_render_bwd_clip_last_ids`.
 - Computation formula:
 
 Traverse the Gaussian spheres in sorted order per pixel. Let the pixel coordinate be $(p_x, p_y)$ and the current Gaussian sphere parameters be $(\mu_x, \mu_y, c_0, c_1, c_2, o, c_r, c_g, c_b, d)$. Define the displacement (the quadratic form is invariant when $dx, dy$ both change sign, so the sign convention matches the backward pass):
@@ -60,7 +60,8 @@ The forward pass also outputs:
 
 - `lastCumsum`: the accumulated transmittance in the log domain $s = \sum \ln(1-\alpha)$;
 - `error`: the Kahan compensation error term (mathematically always 0);
-- `lastIds`: the position, in the sorted list, of the last contributing Gaussian sphere for each pixel (0 for pixels with no contribution).
+- `lastIds`: the position, in the sorted list, of the last contributing Gaussian sphere for each pixel (0 for pixels with no contribution);
+- `alpha`: per-pixel `alpha = 1 - T_K` (computed once per tile after the batch loop; 0 for empty tiles).
 
 These intermediate outputs, together with the inputs `gs`, `tileCoords`, `offsets`, and `gsIds`, serve as the inputs of `calc_render_bwd_clip_last_ids`; note that `depth` has shape (tileNum, 1024), and must be extended to (1, tileNum, 1024) as `vDepth` for the backward pass.
 
@@ -80,6 +81,7 @@ aclnnStatus aclnnCalcRenderFwdClipLastidsGetWorkspaceSize(
     const aclTensor *lastCumsum,
     const aclTensor *error,
     const aclTensor *lastIds,
+    const aclTensor *alpha,
     uint64_t        *workspaceSize,
     aclOpExecutor  **executor)
 ```
@@ -210,6 +212,16 @@ aclnnStatus aclnnCalcRenderFwdClipLastids(
       <td>Yes</td>
     </tr>
     <tr>
+      <td>alpha</td>
+      <td>Output</td>
+      <td>Per-pixel alpha = 1 - T_K (complement of the remaining transmittance).</td>
+      <td>Empty tensors are not supported. Can be used for mask supervision; 0 for empty tiles.</td>
+      <td>FLOAT</td>
+      <td>ND</td>
+      <td>(tileNum, 1024)</td>
+      <td>Yes</td>
+    </tr>
+    <tr>
       <td>workspaceSize</td>
       <td>Output</td>
       <td>Returns the workspace size that needs to be allocated on the device side.</td>
@@ -299,10 +311,10 @@ aclnnStatus aclnnCalcRenderFwdClipLastids(
 
 - The data types of gs, tileCoords, color, depth, lastCumsum, and error are FLOAT.
 - The data types of offsets and gsIds are INT64.
-- The data type of lastIds is INT32.
+- The data type of lastIds is INT32; the data type of alpha is FLOAT.
 - The second dimension of gs is fixed at 10; the second dimension of tileCoords must be 2, and the third dimension (nPixel) is fixed at 1024.
 - offsets must be 1-dimensional with length equal to the number of vector cores (blockDim) + 2*tileNum; otherwise the first-stage interface reports an error.
-- color must be (3, tileNum, 1024); depth, lastCumsum, error, and lastIds must be (tileNum, 1024), and must be pre-allocated by the caller.
+- color must be (3, tileNum, 1024); depth, lastCumsum, error, lastIds, and alpha must be (tileNum, 1024), and must be pre-allocated by the caller.
 - For empty tensors (tileNum == 0), the operator returns immediately without writing the outputs.
 - This operator must be used together with calc_render_bwd_clip_last_ids; the `lastCumsum`, `error`, and `lastIds` outputs need to be passed to the backward operator.
 - bgColor is optional, must have shape (3) and dtype FLOAT; providing it enables background blending.

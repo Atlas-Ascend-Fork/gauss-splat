@@ -300,4 +300,25 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(THREAD_NUM) inline void FwdBgCompose(
     asc_syncthreads();
 }
 
+// -----------------------------------------------------------------------------
+// FwdAlphaOut —— 逐像素 alpha 计算（每 tile 一次，由 SIMD 编排层在批循环结束后调用）：
+//   alpha = 1 - T_K，对数域 T_K = exp(lastCumsum)；乘性模式下 T_K = lastCumsum。
+// 必须放在“每 tile 一次”的层级：批循环中 lastCumsum 为非终态（会被回退改写）。
+// 空 tile 由编排层在阶段 2 直接清零（T_K = 1 ⇒ alpha = 0），不进入本 VF。
+// -----------------------------------------------------------------------------
+__simt_vf__ __aicore__ LAUNCH_BOUND(THREAD_NUM) inline void FwdAlphaOut(__ubuf__ float *lastCumsum,
+                                                                        __ubuf__ float *alpha, int64_t calPixel)
+{
+    const uint64_t tid = AscendC::Simt::GetThreadIdx();
+    if (tid < static_cast<uint64_t>(calPixel)) {
+#if GS_FWD_TRANS_MUL
+        alpha[tid] = 1.0f - lastCumsum[tid]; // 乘性透射率：T_K 直接存于 lastCumsum
+#else
+        alpha[tid] = 1.0f - expf(lastCumsum[tid]); // T_K = e^{s_K}
+#endif
+    }
+    asc_threadfence_block();
+    asc_syncthreads();
+}
+
 #endif // CALC_RENDER_FWD_CLIP_LAST_IDS_SIMT_VF_H

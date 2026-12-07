@@ -133,6 +133,18 @@ class Config:
     # Perf profiling steps: >0 = forward+backward, <0 = forward-only, 0 = eval only
     perf_steps: int = 0
 
+    # --- mask 监督 ---
+    # 开启物体级 mask 监督：仅在前景计算颜色/SSIM，并对 alpha 加监督。
+    use_mask: bool = False
+    # mask 目录（相对 data_dir 解析），按图片文件名去扩展名匹配 <mask_dir>/<stem>.<mask_ext>。
+    mask_dir: str = "debug/image_mask"
+    mask_ext: str = "png"
+    # alpha 监督损失权重。
+    mask_alpha_lambda: float = 1.0
+    # 建议与 use_mask 搭配：每 step 随机背景色（GT 与渲染同一颜色），避免把背景"画"进高斯。
+    use_random_bg: bool = True
+    # eval 固定灰度背景值（use_random_bg 开启时生效）。
+    random_bg_eval_value: float = 0.5
 
     def adjust_steps(self, factor: float):
         self.eval_steps = [int(i * factor) for i in self.eval_steps]

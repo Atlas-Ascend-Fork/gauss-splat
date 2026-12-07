@@ -66,6 +66,14 @@ $$
 
 该项在逆序遍历中按后缀透射率因子 $\prod_{j>i}(1-\alpha_j)$ 精确分摊到每个高斯球，并随 $g_\alpha$ 传播到不透明度、位置、协方差参数。该算子（aclnn/kernel）本身不产出背景色梯度；Python autograd 封装在 `bg_color.requires_grad=True` 时按 gsplat 口径返回 `dL/dbg = Σ T_K·v_color`，否则返回 `None`。
 
+当可选输入 `vAlpha` 传入时（alpha 梯度入口），前向 `alpha = 1 - T_K`，故：
+
+$$
+g_\alpha \mathrel{+}= v_\alpha \cdot T_K/(1-\alpha_i) = v_\alpha \cdot T_{i-1}\cdot\prod_{j>i}(1-\alpha_j)
+$$
+
+该项与背景色项共用后缀透射率因子，并随 $g_\alpha$ 传播到不透明度/位置/协方差参数；`vAlpha` 不传时该项恒为 0。
+
 当 $o \cdot w$ 超过上界 0.999（$\alpha$ 被裁剪）时，不透明度、位置与锥面梯度按无效处理（置0），颜色/深度梯度仍按 $\alpha T_{i-1} v$ 正常累加；当 $\alpha$ 低于有效阈值 $\frac{1}{255}$ 时，该高斯球的全部梯度按无效处理（置0）。各像素的结果按高斯球ID原子累加，得到最终 $v\_Gs$。输出 $v\_Gs$ 由算子内部协作清零，调用方无需预先清零。
 
 
@@ -98,6 +106,7 @@ aclnnStatus aclnnCalcRenderBwdClipLastidsGetWorkspaceSize(
     const aclTensor *gsIds,
     const aclTensor *lastIds,
     const aclTensor *bgColorOptional,
+    const aclTensor *vAlphaOptional,
     int32_t          supportFeatures,
     const aclTensor *vGs,
     const aclTensor *alphaMax,
@@ -232,6 +241,16 @@ aclnnStatus aclnnCalcRenderBwdClipLastids(
       <td>√</td>
     </tr>
     <tr>
+      <td>vAlpha</td>
+      <td>输入</td>
+      <td>逐像素 alpha 梯度 ∂L/∂alpha（可选）。</td>
+      <td>可选输入。形状为 (tileNum, 1024) 或 (1, tileNum, 1024)、float32；不传表示不计算 alpha 梯度路径。</td>
+      <td>FLOAT</td>
+      <td>ND</td>
+      <td>(tileNum, 1024) 或 (1, tileNum, 1024)</td>
+      <td>√</td>
+    </tr>
+    <tr>
       <td>vGs</td>
       <td>输出</td>
       <td>高斯球参数的梯度输出。</td>
@@ -356,10 +375,11 @@ aclnnStatus aclnnCalcRenderBwdClipLastids(
 - tileCoords必须为3维且第二维为2，第三维（nPixel）固定为1024。
 - offsets、gsIds必须为1维；非空tile下offsets长度（vectorNum + 2*tileNum）须大于2*tileNum。
 - vColor、vDepth、lastCumsum、error、lastIds必须与tileCoords共享同一像素网格 (tileNum, 1024)，否则第一段接口返回 shape_mismatch 错误。
+- vAlpha 为可选输入，形状必须为 (tileNum, 1024) 或 (1, tileNum, 1024)、数据类型 FLOAT；不传表示不计算 alpha 梯度。
 - 该算子需与calc_render_fwd_clip_last_ids配套使用，`gs`、`tileCoords`、`offsets`、`gsIds` 与前向输入一致，`lastCumsum`、`error`、`lastIds` 必须为前向对应输出，`vDepth` 由前向 `depth` 扩展通道维得到。
 - 输出vGs由算子内部协作清零后再累加，调用方无需预先清零。
 - alphaMax、gradAbs为必选输出，数据类型FLOAT；关闭对应位时可为空 tensor（{0}），开启时 `alphaMax`形状为(nGauss)、`gradAbs`形状为(2, nGauss)且为axis-major布局：`gradAbs[0*nGauss + gid]`为x分量、`gradAbs[1*nGauss + gid]`为y分量。
-- `support_features` 为特性开关属性（默认0，aclnn 调用方需显式传入）：`1 << 2` 启用 `alphaMax`，`1 << 3` 启用 `gradAbs`。对应位关闭时该输出不计算、不写出，可传空 tensor（{0}）；开启时必须传入形状正确的 buffer（host tiling 会校验）。`gauss_splat` 的 C++ 包装层（csrc）会根据 `alphaMax`/`gradAbs` 是否传入自动设置该属性（未传时使用临时 buffer），直接调用 aclnn 的调用方需显式设置。kernel 按位解析该掩码，后续新增特性只需追加位定义。
+- `support_features` 为特性开关属性（默认0，aclnn 调用方需显式传入）：`1 << 2` 启用 `alphaMax`，`1 << 3` 启用 `gradAbs`，`1 << 4` 启用 `vAlpha`（alpha 梯度入口）。对应位关闭时该输出不计算、不写出，可传空 tensor（{0}）；开启时必须传入形状正确的 buffer（host tiling 会校验）。`gauss_splat` 的 C++ 包装层（csrc）会根据 `alphaMax`/`gradAbs` 是否传入自动设置该属性（未传时使用临时 buffer），直接调用 aclnn 的调用方需显式设置。kernel 按位解析该掩码，后续新增特性只需追加位定义。
 - 已启用的 alphaMax、gradAbs 由调用方在反向开始前清零一次；算子内部只做原子取最大/原子累加。多视角场景下各视角写入共享buffer的对应切片。
 - 启用背景色时，前向叠加的背景色与反向修正使用的背景色必须是同一份（相同值），否则产生系统性梯度偏差。
 - 空tensor（tileNum为0或nGauss为0）场景下输出vGs全为0。

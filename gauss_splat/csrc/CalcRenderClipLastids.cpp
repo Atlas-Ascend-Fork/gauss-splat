@@ -51,11 +51,9 @@ void CheckBgColor(const c10::optional<at::Tensor> &bgColor, const at::Tensor &gs
     }
 }
 }
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> 
-calc_render_fwd_clip_last_ids(
-    const at::Tensor &gs, const at::Tensor &tileCoords,
-    const at::Tensor &offsets, const at::Tensor &gsIds,
-    const c10::optional<at::Tensor> &bgColor)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+calc_render_fwd_clip_last_ids(const at::Tensor &gs, const at::Tensor &tileCoords, const at::Tensor &offsets,
+                              const at::Tensor &gsIds, const c10::optional<at::Tensor> &bgColor)
 {
     CheckInputs(gs, tileCoords, offsets, gsIds);
     CheckBgColor(bgColor, gs, "bg_color");
@@ -65,19 +63,19 @@ calc_render_fwd_clip_last_ids(
     auto lastCumsum = at::zeros({t, p}, gs.options());
     auto error = at::zeros({t, p}, gs.options());
     auto lastIds = at::full({t, p}, -1, gs.options().dtype(at::kInt));
-    EXEC_NPU_CMD(aclnnCalcRenderFwdClipLastids, gs, tileCoords, offsets, gsIds,
-                 bgColor, color, depth, lastCumsum, error, lastIds);
-    return std::make_tuple(color, depth, lastCumsum, error, lastIds);
+    // alpha 一等输出：alpha = 1 - T_K（float32，[T,P]，与 lastCumsum 同形）。
+    auto alpha = at::zeros({t, p}, gs.options());
+    EXEC_NPU_CMD(aclnnCalcRenderFwdClipLastids, gs, tileCoords, offsets, gsIds, bgColor, color, depth, lastCumsum,
+                 error, lastIds, alpha);
+    return std::make_tuple(color, depth, lastCumsum, error, lastIds, alpha);
 }
 
-at::Tensor calc_render_bwd_clip_last_ids(
-    const at::Tensor &vColor, const at::Tensor &vDepth,
-    const at::Tensor &lastCumsum, const at::Tensor &error,
-    const at::Tensor &gs, const at::Tensor &tileCoords,
-    const at::Tensor &offsets, const at::Tensor &gsIds, const at::Tensor &lastIds,
-    const c10::optional<at::Tensor> &bgColor,
-    const c10::optional<at::Tensor> &alphaMax,
-    const c10::optional<at::Tensor> &gradAbs)
+at::Tensor
+calc_render_bwd_clip_last_ids(const at::Tensor &vColor, const at::Tensor &vDepth, const at::Tensor &lastCumsum,
+                              const at::Tensor &error, const at::Tensor &gs, const at::Tensor &tileCoords,
+                              const at::Tensor &offsets, const at::Tensor &gsIds, const at::Tensor &lastIds,
+                              const c10::optional<at::Tensor> &bgColor, const c10::optional<at::Tensor> &vAlpha,
+                              const c10::optional<at::Tensor> &alphaMax, const c10::optional<at::Tensor> &gradAbs)
 {
     CheckInputs(gs, tileCoords, offsets, gsIds);
     CheckTensor(vColor, gs, at::kFloat, "vColor");
@@ -92,6 +90,16 @@ at::Tensor calc_render_bwd_clip_last_ids(
     TORCH_CHECK(lastCumsum.sizes() == at::IntArrayRef({t, p}) &&
                 error.sizes() == lastCumsum.sizes() && lastIds.sizes() == lastCumsum.sizes(),
                 "lastCumsum, error and lastIds must have shape [T,P]");
+    // vAlpha：[T,P] 或 [1,T,P]，reshape 成 [T,P]；其余形状/类型直接报错。
+    c10::optional<at::Tensor> vAlphaTp;
+    if (vAlpha.has_value() && vAlpha->defined()) {
+        const at::Tensor &va = *vAlpha;
+        CheckTensor(va, gs, at::kFloat, "vAlpha");
+        TORCH_CHECK((va.dim() == 2 && va.sizes() == at::IntArrayRef({t, p})) ||
+                        (va.dim() == 3 && va.sizes() == at::IntArrayRef({1, t, p})),
+                    "vAlpha must have shape [T,P] or [1,T,P], got ", va.sizes());
+        vAlphaTp = va.reshape({t, p}).contiguous();
+    }
     const auto nGauss = gs.size(0);
     int32_t supportFeatures = 0;
     const bool calcAlphaMax = alphaMax.has_value() && alphaMax->defined();
@@ -117,8 +125,7 @@ at::Tensor calc_render_bwd_clip_last_ids(
     at::Tensor gradAbsOut = calcGradAbs
         ? *gradAbs : at::empty({0}, gs.options());
     auto vGs = at::zeros_like(gs);
-    EXEC_NPU_CMD(aclnnCalcRenderBwdClipLastids, vColor, vDepth, lastCumsum, error,
-                 gs, tileCoords, offsets, gsIds, lastIds, bgColor, supportFeatures,
-                 vGs, alphaMaxOut, gradAbsOut);
+    EXEC_NPU_CMD(aclnnCalcRenderBwdClipLastids, vColor, vDepth, lastCumsum, error, gs, tileCoords, offsets, gsIds,
+                 lastIds, bgColor, vAlphaTp, supportFeatures, vGs, alphaMaxOut, gradAbsOut);
     return vGs;
 }

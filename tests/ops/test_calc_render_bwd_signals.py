@@ -139,7 +139,7 @@ class TestCalcRenderBwdSignals(TestCase):
         rast_ctx = RastCtx()
         rast_ctx.prealloc_if_need(1, 1, self.n_gs, means2d.device,
                                   OutputConfig(alpha_max_enable=allocate_alpha, grad_abs_enable=allocate_grad))
-        render_colors, render_depths = calc_render(
+        render_colors, render_depths, _ = calc_render(
             means2d.transpose(0, 1), conics[0], conics[1], conics[2],
             opacities, colors.transpose(0, 1), depths[None, :],
             inp['pix_coords'], inp['lb_sched'], inp['sorted_ids'],

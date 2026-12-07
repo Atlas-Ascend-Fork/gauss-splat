@@ -313,7 +313,7 @@ class TestCalcRenderForwardDoubleClipGsids(TestCase):
                                            num_vector_core).clone().detach().to(torch.int64).npu()
         cf_means2 = means2d.transpose(0, 1)
         cf_colors3 = colors.transpose(0, 1)
-        cf_render_colors, cf_render_depths = calc_render(cf_means2,
+        cf_render_colors, cf_render_depths, _ = calc_render(cf_means2,
                                                         conics_0, conics_1, conics_2,
                                                         opacities.squeeze(dim=-1),
                                                         cf_colors3,

@@ -96,10 +96,10 @@ def main(local_rank: int, world_rank, world_size: int, cfg: Config):
         start = torch.npu.Event(enable_timing=True)
         end = torch.npu.Event(enable_timing=True)
         start.record()
-        ret = fn()
+        fn_result = fn()
         end.record()
         torch_npu.npu.synchronize()
-        return ret, start.elapsed_time(end) / 1000.0
+        return fn_result, start.elapsed_time(end) / 1000.0
 
     # e2e time logger (train / infer / total + per-step/per-image averages).
     def log_e2e_time(timings, render_times, num_train_steps, num_val_images):
@@ -130,6 +130,9 @@ def main(local_rank: int, world_rank, world_size: int, cfg: Config):
 
     timings = {}           # total device-side time per phase (seconds)
     render_times = {}      # pure render wall-clock time per phase (seconds)
+    # time_span 返回的被计时函数结果：eval 时为 (render_time, num_images)，
+    # perf/train 模式为 None；先初始化为 None，避免部分分支未赋值。
+    run_result = None
     # ===== [Profiling 修改] 结束 =====
 
     if cfg.ckpt is not None:
@@ -140,36 +143,38 @@ def main(local_rank: int, world_rank, world_size: int, cfg: Config):
             for key in runner.splats:
                 runner.splats[key].requires_grad_(True)
             # ===== [Profiling 修改] 开始：包裹 perf_backward 计时 =====
-            _, timings["train"] = time_span(
+            run_result, timings["train"] = time_span(
                 lambda: runner.perf_backward(num_steps=cfg.perf_steps)
             )
             # ===== [Profiling 修改] 结束 =====
         elif cfg.perf_steps < 0:
             # forward-only perf mode: run N forward iterations (no backward)
             # ===== [Profiling 修改] 开始：包裹 perf_forward 计时 =====
-            _, timings["train"] = time_span(
+            run_result, timings["train"] = time_span(
                 lambda: runner.perf_forward(num_steps=-cfg.perf_steps)
             )
             # ===== [Profiling 修改] 结束 =====
         else:
             # run eval only (forward under no_grad)
             # ===== [Profiling 修改] 开始：包裹 eval 计时 =====
-            ret, timings["infer"] = time_span(lambda: runner.eval(step=step))
-            render_times["infer"] = ret[0] if ret else 0.0
+            run_result, timings["infer"] = time_span(lambda: runner.eval(step=step))
+            render_times["infer"] = run_result[0] if run_result else 0.0
             # ===== [Profiling 修改] 结束 =====
     else:
         # ===== [Profiling 修改] 开始：包裹 train + eval 计时 =====
-        _, timings["train"] = time_span(runner.train)
+        run_result, timings["train"] = time_span(runner.train)
         # Standalone inference (eval) speed test after training.
-        ret, timings["infer"] = time_span(
+        run_result, timings["infer"] = time_span(
             lambda: runner.eval(step=cfg.max_steps, stage="test")
         )
-        render_times["infer"] = ret[0] if ret else 0.0
+        render_times["infer"] = run_result[0] if run_result else 0.0
         # ===== [Profiling 修改] 结束 =====
 
     # ===== [Profiling 修改] 开始：汇总输出 e2e 时间 =====
     num_train_steps = cfg.max_steps if cfg.ckpt is None else abs(cfg.perf_steps)
-    num_val_images = len(runner.valset)
+    # eval 返回 (total_render_time, num_images)：优先使用实际评估张数
+    # （mask 监督下无 mask 的图会被跳过）；perf 模式无 eval 时回退到验证集总张数。
+    num_val_images = run_result[1] if (run_result and run_result[1] > 0) else len(runner.valset)
     log_e2e_time(timings, render_times, num_train_steps, num_val_images)
     # ===== [Profiling 修改] 结束 =====
 

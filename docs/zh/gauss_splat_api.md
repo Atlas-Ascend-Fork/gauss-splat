@@ -127,7 +127,7 @@ means2d, depths, conics, opacities, radius, covars2d, colors, cnt, proj_filter, 
 
 ### 3. calc_render
 
-**功能**: 计算高斯溅射渲染，执行alpha混合和深度计算。
+**功能**: 计算高斯溅射渲染，执行 alpha 混合和深度计算。A5 `clip_lastids` 下还会返回逐像素 `alpha`。
 
 **位置**: `gauss_splat.calc_render`
 
@@ -145,22 +145,23 @@ means2d, depths, conics, opacities, radius, covars2d, colors, cnt, proj_filter, 
 - `tile_coords` (Tensor): 分块坐标，形状 (tileNum, 2, nPixel)
 - `offsets` (Tensor): 偏移量，形状 (vectorCnt + (TileNum * 2))
 - `sorted_gs_ids` (Tensor): 排序后的高斯点ID，形状 (totalGauss)
-- `bg_color` (Tensor, optional): 背景色 RGB，形状 (3,)，float32；None 表示关闭（仅 A5 `clip_lastids`）。需与输入同 device；传入 `requires_grad=True` 的张量时，反向返回 `dL/dbg = Σ T_K·v_color`；是否加入优化器由调用方决定。
+- `bg_color` (Tensor, optional): 背景色 RGB，形状 (3,)，float32；None 表示关闭。`calc_render` 仅支持 A5 `clip_lastids` 后端。需与输入同 device；传入 `requires_grad=True` 的张量时，反向返回 `dL/dbg = Σ T_K·v_color`；是否加入优化器由调用方决定。
 - `rast_ctx` (RastCtx, optional): 光栅化上下文，默认自动创建。A5 `clip_lastids` 下，`alpha_max/grad_abs` 不是函数返回值，而是写进 `rast_ctx` 里：
   - 先告诉它要哪几个信号：`prealloc_if_need(..., OutputConfig(alpha_max_enable=..., grad_abs_enable=...))`。要 `alpha_max` 就把 `alpha_max_enable` 传 `True`；要 `grad_abs` 就把 `grad_abs_enable` 传 `True`；不要就传 `False`。
   - 反向时只往“已经要了的”那几块内存里写；没要的保持 `None`，也不会算。
   - 写之前 `CalcRender.backward` 会先把它们清零，不用你自己清。
   - 最好两个一起开或一起关。只开一个的话，`info` 里只有开的那一个；而且后面 projection 做信号重映射时要求两个都在，只开一个就不会走重映射。
   - 如果你是绕过 `calc_render` 直接调底层 aclnn 算子，那就得自己清零，并且自己把 `support_features` 传进去。
-  - 非 A5 或非 `clip_lastids` 后端没有这两个信号。
+  - `calc_render` 仅支持 A5 `clip_lastids` 后端；其他后端会直接抛出错误。
 
-**返回值**:
+**返回值**（三元组）: `color, depth, alpha = calc_render(...)`
 
-- 如果提供`depths`:
-  - `color` (Tensor): 渲染的颜色图像，形状 (3, tileNum, nPixel)
-  - `depth` (Tensor): 渲染的深度图像，形状 (1, tileNum, nPixel)
-- 如果不提供`depths`:
-  - `color` (Tensor): 渲染的颜色图像，形状 (3, tileNum, nPixel)
+- `color` (Tensor): 渲染颜色，形状 (3, tileNum, nPixel)
+- `depth` (Tensor | None): 渲染深度，形状 (1, tileNum, nPixel)；未提供 `depths` 时为 `None`
+- `alpha` (Tensor | None): 逐像素 `alpha = 1 - T_K`，形状 (tileNum, nPixel)；`clip_gsids`（A2/A3）返回 `None`
+
+> A5 `clip_lastids` 下 alpha 与颜色在同一次前向中返回，反向可接收 `∂L/∂alpha`（底层通过可选输入 `vAlpha`）；`clip_gsids` 无 alpha。
+> 空 tile 的 `alpha` 恒为 0（`T_K = 1`）。`Rasterizer.rasterize` 仍返回 `(colors, depths, alphas, meta)`。
 
 > 稠密化信号不是返回值，而是写入 `rast_ctx` 的 buffer：`alpha_max` 为每个高斯球在覆盖像素上的最大混合权重 `max(α·T)`，`grad_abs` 为 `(Σ|∂L/∂μ_x|, Σ|∂L/∂μ_y|)`，按 `[B,C,N]`/`[B,C,2,N]` 组织，供 `DensifyLongAxisSplitStrategy` 等消费。
 >
@@ -172,13 +173,13 @@ means2d, depths, conics, opacities, radius, covars2d, colors, cnt, proj_filter, 
 
 ```python
 b, c = 0, 0  # pix_coords、lb_sched 和 sorted_gs_id 也须对应此视角
-render_colors, render_depths = gauss_splat.calc_render(
+render_colors, render_depths, render_alpha = gauss_splat.calc_render(
     means2d[b, c], conics[b, c, 0], conics[b, c, 1], conics[b, c, 2],
     opacities[b, c], colors[b, c], depths[b, c].unsqueeze(0),
     pix_coords, lb_sched, sorted_gs_id
 )
 # 可选背景色（A5）：传入 bg_color 即启用
-render_colors_bg, render_depths_bg = gauss_splat.calc_render(
+render_colors_bg, render_depths_bg, render_alpha_bg = gauss_splat.calc_render(
     means2d[b, c], conics[b, c, 0], conics[b, c, 1], conics[b, c, 2],
     opacities[b, c], colors[b, c], depths[b, c].unsqueeze(0),
     pix_coords, lb_sched, sorted_gs_id, torch.tensor([0.2, 0.4, 0.6], device=means2d.device)
@@ -187,7 +188,7 @@ render_colors_bg, render_depths_bg = gauss_splat.calc_render(
 from gauss_splat.ops.rast_ctx import RastCtx, OutputConfig
 rast_ctx = RastCtx()
 rast_ctx.prealloc_if_need(1, 1, means2d.shape[-1], means2d.device, OutputConfig(alpha_max_enable=True, grad_abs_enable=True))
-render_colors, render_depths = gauss_splat.calc_render(
+render_colors, render_depths, render_alpha = gauss_splat.calc_render(
     means2d[b, c], conics[b, c, 0], conics[b, c, 1], conics[b, c, 2],
     opacities[b, c], colors[b, c], depths[b, c].unsqueeze(0),
     pix_coords, lb_sched, sorted_gs_id, None, rast_ctx

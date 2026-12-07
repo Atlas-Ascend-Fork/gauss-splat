@@ -69,6 +69,7 @@ def load_parser(manager, real_paths=False):
     path_stub = types.SimpleNamespace(join=lambda *parts: "/".join(parts), exists=lambda _: True)
     namespace = {
         "np": np,
+        "Optional": Optional,
         "os": os if real_paths else types.SimpleNamespace(path=path_stub),
         "json": json,
         "pycolmap": types.SimpleNamespace(Reconstruction=lambda _: manager),

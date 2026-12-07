@@ -68,11 +68,15 @@ class Parser:
         factor: int = 1,
         normalize: bool = False,
         test_every: int = 8,
+        mask_dir: Optional[str] = None,
+        mask_ext: str = "png",
     ):
         self.data_dir = data_dir
         self.factor = factor
         self.normalize = normalize
         self.test_every = test_every
+        self.mask_dir = mask_dir
+        self.mask_ext = mask_ext
 
         colmap_dir = os.path.join(data_dir, "sparse/0/")
         if not os.path.exists(colmap_dir):
@@ -203,6 +207,20 @@ class Parser:
             image_files = sorted(_get_rel_paths(image_dir))
         colmap_to_image = dict(zip(colmap_files, image_files))
         image_paths = [os.path.join(image_dir, colmap_to_image[f]) for f in image_names]
+
+        # 逐图 mask：按图片文件名（去扩展名）匹配 <mask_root>/<image_stem>.<mask_ext>。
+        # mask_dir 相对路径按 data_dir 解析；缺失的图 mask_paths 置 None。
+        self.mask_paths = [None] * len(image_names)
+        if mask_dir:
+            mask_root = mask_dir if os.path.isabs(mask_dir) else os.path.join(data_dir, mask_dir)
+            found = 0
+            for i, name in enumerate(image_names):
+                stem = os.path.splitext(os.path.basename(name))[0]
+                candidate = os.path.join(mask_root, f"{stem}.{mask_ext}")
+                if os.path.isfile(candidate):
+                    self.mask_paths[i] = candidate
+                    found += 1
+            print(f"[Parser] mask_dir={mask_root}: {found}/{len(image_names)} masks found.")
 
         # 3D points and {image_name -> [point_idx]}
         # Point IDs are sparse identifiers, not row indices in the training arrays.
@@ -374,7 +392,21 @@ class Dataset:
         K = self.parser.Ks_dict[camera_id].copy()  # undistorted K
         params = self.parser.params_dict[camera_id]
         camtoworlds = self.parser.camtoworlds[index]
-        mask = self.parser.mask_dict[camera_id]
+        mask = self.parser.mask_dict[camera_id]  # 鱼眼去畸变 ROI 掩码（可能为 None）
+
+        # 读取逐图 mask 文件（灰度 >127 为前景）；先对齐到当前图像空间尺寸（factor 缩放）。
+        file_mask = None
+        # 兼容未提供 mask_paths 的旧 Parser / 测试替身。
+        mask_paths = getattr(self.parser, "mask_paths", None)
+        mask_path = mask_paths[index] if mask_paths is not None else None
+        if mask_path is not None:
+            file_mask = np.array(Image.open(mask_path).convert("L")) > 127
+            if file_mask.shape[:2] != image.shape[:2]:
+                file_mask = cv2.resize(
+                    file_mask.astype(np.uint8),
+                    (image.shape[1], image.shape[0]),
+                    interpolation=cv2.INTER_NEAREST,
+                ).astype(bool)
 
         if len(params) > 0:
             # Images are distorted. Undistort them.
@@ -385,6 +417,11 @@ class Dataset:
             image = cv2.remap(image, mapx, mapy, cv2.INTER_LINEAR)
             x, y, w, h = self.parser.roi_undist_dict[camera_id]
             image = image[y : y + h, x : x + w]
+            if file_mask is not None:
+                file_mask = cv2.remap(
+                    file_mask.astype(np.uint8), mapx, mapy, cv2.INTER_NEAREST
+                ) > 0
+                file_mask = file_mask[y : y + h, x : x + w]
 
         if self.patch_size is not None:
             # Random crop.
@@ -394,8 +431,14 @@ class Dataset:
             image = image[y : y + self.patch_size, x : x + self.patch_size]
             if mask is not None:
                 mask = mask[y : y + self.patch_size, x : x + self.patch_size]
+            if file_mask is not None:
+                file_mask = file_mask[y : y + self.patch_size, x : x + self.patch_size]
             K[0, 2] -= x
             K[1, 2] -= y
+
+        # 文件 mask 与鱼眼 ROI 掩码同时存在时取交集；否则用存在的那个。
+        if file_mask is not None:
+            mask = file_mask if mask is None else np.logical_and(file_mask, mask)
 
         data = {
             "K": torch.from_numpy(K).float(),

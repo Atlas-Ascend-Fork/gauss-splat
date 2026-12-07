@@ -46,7 +46,7 @@ def _call(alpha_max, grad_abs):
     gs, tile_coords, offsets, gs_ids, v_color, v_depth, last_cumsum, error, last_ids = _raw_inputs()
     return gsplat_c.calc_render_bwd_clip_last_ids(
         v_color, v_depth, last_cumsum, error, gs, tile_coords, offsets, gs_ids,
-        last_ids, None, alpha_max, grad_abs,
+        last_ids, None, None, alpha_max, grad_abs,
     )
 
 
@@ -85,7 +85,7 @@ def _call_scene(alpha_max, grad_abs):
         _signal_scene_inputs()
     return gsplat_c.calc_render_bwd_clip_last_ids(
         v_color, v_depth, last_cumsum, error, gs, coords, offsets, gs_ids,
-        last_ids, None, alpha_max, grad_abs,
+        last_ids, None, None, alpha_max, grad_abs,
     )
 
 

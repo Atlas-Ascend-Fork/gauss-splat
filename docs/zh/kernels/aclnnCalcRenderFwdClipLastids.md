@@ -15,7 +15,7 @@
 
 ## 功能说明
 
-- 接口功能：`calc_render_fwd_clip_last_ids`计算SIMT渲染的前向过程，对每个像素按深度排序逐高斯球执行alpha blending累积，输出颜色、深度，并保存反向传播所需的中间结果（`lastCumsum`、`error`、`lastIds`）。该算子与`calc_render_bwd_clip_last_ids`成对使用。
+- 接口功能：`calc_render_fwd_clip_last_ids`计算SIMT渲染的前向过程，对每个像素按深度排序逐高斯球执行alpha blending累积，输出颜色、深度与逐像素 `alpha`，并保存反向传播所需的中间结果（`lastCumsum`、`error`、`lastIds`）。该算子与`calc_render_bwd_clip_last_ids`成对使用。
 - 计算公式：
 
 逐像素按排序顺序遍历高斯球，记像素坐标为 $(p_x, p_y)$，当前高斯球参数为 $(\mu_x, \mu_y, c_0, c_1, c_2, o, c_r, c_g, c_b, d)$，定义位移（二次型对 $dx, dy$ 同时变号不变，故符号约定与反向一致）：
@@ -60,7 +60,8 @@ $$
 
 - `lastCumsum`：对数域累积透射率 $s = \sum \ln(1-\alpha)$；
 - `error`：Kahan补偿误差项（数学真值恒为0）；
-- `lastIds`：逐像素最后一个贡献高斯球在排序列表中的位置（无贡献像素为0）。
+- `lastIds`：逐像素最后一个贡献高斯球在排序列表中的位置（无贡献像素为0）；
+- `alpha`：逐像素 `alpha = 1 - T_K`（批循环结束后按 tile 计算一次；空 tile 为 0）。
 
 这些中间输出与输入 `gs`、`tileCoords`、`offsets`、`gsIds` 一同作为 `calc_render_bwd_clip_last_ids` 的输入；其中 `depth` 为 (tileNum, 1024)，反向时需扩展为 (1, tileNum, 1024) 作为 `vDepth`。
 
@@ -80,6 +81,7 @@ aclnnStatus aclnnCalcRenderFwdClipLastidsGetWorkspaceSize(
     const aclTensor *lastCumsum,
     const aclTensor *error,
     const aclTensor *lastIds,
+    const aclTensor *alpha,
     uint64_t        *workspaceSize,
     aclOpExecutor  **executor)
 ```
@@ -210,6 +212,16 @@ aclnnStatus aclnnCalcRenderFwdClipLastids(
       <td>√</td>
     </tr>
     <tr>
+      <td>alpha</td>
+      <td>输出</td>
+      <td>逐像素 alpha = 1 - T_K（剩余透光率的补）。</td>
+      <td>不支持空tensor。可用于 mask 监督；空 tile 为 0。</td>
+      <td>FLOAT</td>
+      <td>ND</td>
+      <td>(tileNum, 1024)</td>
+      <td>√</td>
+    </tr>
+    <tr>
       <td>workspaceSize</td>
       <td>输出</td>
       <td>返回需要在Device侧申请的workspace大小。</td>
@@ -297,12 +309,12 @@ aclnnStatus aclnnCalcRenderFwdClipLastids(
 
 ## 约束说明
 
-- gs、tileCoords、color、depth、lastCumsum、error的数据类型为FLOAT。
+- gs、tileCoords、color、depth、lastCumsum、error、alpha的数据类型为FLOAT。
 - offsets、gsIds的数据类型为INT64。
 - lastIds的数据类型为INT32。
 - gs的第二维固定为10；tileCoords的第二维必须为2，第三维（nPixel）固定为1024。
 - offsets必须为1维，且长度等于向量核数（blockDim）+ 2*tileNum，否则第一段接口报错。
-- color必须为 (3, tileNum, 1024)；depth、lastCumsum、error、lastIds必须为 (tileNum, 1024)，且必须由调用方预分配。
+- color必须为 (3, tileNum, 1024)；depth、lastCumsum、error、lastIds、alpha必须为 (tileNum, 1024)，且必须由调用方预分配。
 - 空tensor（tileNum为0）场景下算子直接返回，不写出输出。
 - 该算子需与calc_render_bwd_clip_last_ids配套使用，`lastCumsum`、`error`、`lastIds` 输出需传给反向算子。
 - bgColor 为可选输入，形状必须为 (3)、数据类型 FLOAT；传入即启用背景色。

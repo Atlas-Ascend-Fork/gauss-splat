@@ -68,18 +68,15 @@ gaussian_filter(at::Tensor &means, at::Tensor &colors, at::Tensor &det, at::Tens
 // SIMT rendering: lastIds contains per-pixel global positions in gsIds.
 // Optional bgColor enables background blending when present; backward receives
 // the same background value used by the forward pass (not dL/dbg).
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> calc_render_fwd_clip_last_ids(
-    const at::Tensor &gs, const at::Tensor &tileCoords,
-    const at::Tensor &offsets, const at::Tensor &gsIds,
-    const c10::optional<at::Tensor> &bgColor);
-at::Tensor calc_render_bwd_clip_last_ids(
-    const at::Tensor &vColor, const at::Tensor &vDepth,
-    const at::Tensor &lastCumsum, const at::Tensor &error,
-    const at::Tensor &gs, const at::Tensor &tileCoords,
-    const at::Tensor &offsets, const at::Tensor &gsIds, const at::Tensor &lastIds,
-    const c10::optional<at::Tensor> &bgColor,
-    const c10::optional<at::Tensor> &alphaMax,
-    const c10::optional<at::Tensor> &gradAbs);
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+calc_render_fwd_clip_last_ids(const at::Tensor &gs, const at::Tensor &tileCoords, const at::Tensor &offsets,
+                              const at::Tensor &gsIds, const c10::optional<at::Tensor> &bgColor);
+at::Tensor
+calc_render_bwd_clip_last_ids(const at::Tensor &vColor, const at::Tensor &vDepth, const at::Tensor &lastCumsum,
+                              const at::Tensor &error, const at::Tensor &gs, const at::Tensor &tileCoords,
+                              const at::Tensor &offsets, const at::Tensor &gsIds, const at::Tensor &lastIds,
+                              const c10::optional<at::Tensor> &bgColor, const c10::optional<at::Tensor> &vAlpha,
+                              const c10::optional<at::Tensor> &alphaMax, const c10::optional<at::Tensor> &gradAbs);
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 fused_ssim_forward(at::Tensor &img1, at::Tensor &img2, at::Tensor &weight, int window_size);

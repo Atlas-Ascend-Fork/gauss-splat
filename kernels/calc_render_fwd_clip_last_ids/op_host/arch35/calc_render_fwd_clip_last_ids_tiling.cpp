@@ -19,7 +19,7 @@
 namespace optiling {
 namespace {
 constexpr size_t kInputCount = 5;
-constexpr size_t kTensorCount = 10;
+constexpr size_t kTensorCount = 11;
 // 可选输入 bgColor 在输入序中的位置。
 constexpr size_t kBgColorIdx = 4;
 // HostTiling.md §3 固定维契约：N_PIXEL_FIXED = 1024（32×32 tile，T1）、
@@ -28,13 +28,12 @@ constexpr int64_t kPixelCount = 1024;
 constexpr int64_t kGsAttrNum = 10;
 // HostTiling.md §3 行 5：各维 ∈ [0, 2^31−1]（含 NGauss < 2^31，T8 前提）。
 constexpr int64_t kMaxDim = 2147483647;
-constexpr std::array<const char*, kTensorCount> kNames = {
-    "gs", "tileCoords", "offsets", "gsIds", "bgColor",
-    "color", "depth", "lastCumsum", "error", "lastIds"};
-constexpr std::array<ge::DataType, kTensorCount> kDtypes = {
-    ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_INT64, ge::DT_INT64, ge::DT_FLOAT,
-    ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_INT32};
-constexpr std::array<size_t, kTensorCount> kRanks = {2, 3, 1, 1, 1, 3, 2, 2, 2, 2};
+constexpr std::array<const char *, kTensorCount> kNames = {
+    "gs", "tileCoords", "offsets", "gsIds", "bgColor", "color", "depth", "lastCumsum", "error", "lastIds", "alpha"};
+constexpr std::array<ge::DataType, kTensorCount> kDtypes = {ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_INT64, ge::DT_INT64,
+                                                            ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
+                                                            ge::DT_FLOAT, ge::DT_INT32, ge::DT_FLOAT};
+constexpr std::array<size_t, kTensorCount> kRanks = {2, 3, 1, 1, 1, 3, 2, 2, 2, 2, 2};
 using Shapes = std::array<const gert::StorageShape*, kTensorCount>;
 
 ge::graphStatus Fail(const char* reason)

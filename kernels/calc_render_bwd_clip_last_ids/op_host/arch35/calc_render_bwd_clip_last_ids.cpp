@@ -149,6 +149,15 @@ public:
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 
+        // --- Input: vAlpha (float32, [T,P] 或 [1,T,P], OPTIONAL) ---
+        // alpha 一等输出的上游梯度 ∂L/∂alpha，追加为第 11 个输入（索引 10）。
+        // 缺失时走零开销路径（useVAlpha=0），原有梯度输出不变。
+        this->Input("vAlpha")
+            .ParamType(OPTIONAL)
+            .DataType({ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND});
+
         // --- Output: vGs (float32, [N,10]) ---
         // Per-gaussian gradients; kernel 入口协作清零后仅原子累加（非 inplace）。
         // vGs.shape = gs.shape, vGs.dtype = gs.dtype (proto.md §4)。

@@ -31,6 +31,7 @@ struct TensorResources {
     void* lastCumsumDeviceAddr = nullptr;
     void* errorDeviceAddr = nullptr;
     void* lastIdsDeviceAddr = nullptr;
+    void *alphaDeviceAddr = nullptr;
 
     aclTensor* gsTensor = nullptr;
     aclTensor* tileCoordsTensor = nullptr;
@@ -42,6 +43,7 @@ struct TensorResources {
     aclTensor* lastCumsumTensor = nullptr;
     aclTensor* errorTensor = nullptr;
     aclTensor* lastIdsTensor = nullptr;
+    aclTensor *alphaTensor = nullptr;
 };
 
 int InitializeTensors(TensorResources& resources, int32_t deviceId) {
@@ -69,6 +71,7 @@ int InitializeTensors(TensorResources& resources, int32_t deviceId) {
     std::vector<int64_t> lastCumsumShape = {tileNum, nPixel};
     std::vector<int64_t> errorShape = {tileNum, nPixel};
     std::vector<int64_t> lastIdsShape = {tileNum, nPixel};
+    std::vector<int64_t> alphaShape = {tileNum, nPixel};
 
     std::vector<float> gsHostData(GetShapeSize(gsShape), 0.5f);
     std::vector<float> tileCoordsHostData(GetShapeSize(tileCoordsShape), 0.0f);
@@ -88,6 +91,7 @@ int InitializeTensors(TensorResources& resources, int32_t deviceId) {
     std::vector<float> lastCumsumHostData(GetShapeSize(lastCumsumShape), 0.0f);
     std::vector<float> errorHostData(GetShapeSize(errorShape), 0.0f);
     std::vector<int32_t> lastIdsHostData(GetShapeSize(lastIdsShape), -1);
+    std::vector<float> alphaHostData(GetShapeSize(alphaShape), 0.0f);
 
     int ret = CreateAclTensor(gsHostData, gsShape, &resources.gsDeviceAddr,
                               aclDataType::ACL_FLOAT, &resources.gsTensor);
@@ -129,6 +133,11 @@ int InitializeTensors(TensorResources& resources, int32_t deviceId) {
                           aclDataType::ACL_INT32, &resources.lastIdsTensor);
     if (!CHECK_RET(ret == ACL_SUCCESS)) return ret;
 
+    ret = CreateAclTensor(alphaHostData, alphaShape, &resources.alphaDeviceAddr, aclDataType::ACL_FLOAT,
+                          &resources.alphaTensor);
+    if (!CHECK_RET(ret == ACL_SUCCESS))
+        return ret;
+
     return ACL_SUCCESS;
 }
 
@@ -138,9 +147,9 @@ int ExecuteCalcRenderFwdClipLastids(TensorResources& resources, aclrtStream stre
     aclOpExecutor* executor;
 
     int ret = aclnnCalcRenderFwdClipLastidsGetWorkspaceSize(
-        resources.gsTensor, resources.tileCoordsTensor, resources.offsetsTensor, resources.gsIdsTensor,
-        bgColorTensor, resources.colorTensor, resources.depthTensor, resources.lastCumsumTensor, resources.errorTensor,
-        resources.lastIdsTensor, workspaceSize, &executor);
+        resources.gsTensor, resources.tileCoordsTensor, resources.offsetsTensor, resources.gsIdsTensor, bgColorTensor,
+        resources.colorTensor, resources.depthTensor, resources.lastCumsumTensor, resources.errorTensor,
+        resources.lastIdsTensor, resources.alphaTensor, workspaceSize, &executor);
 
     if (!CHECK_RET(ret == ACL_SUCCESS)) {
         LOG_PRINT("aclnnCalcRenderFwdClipLastidsGetWorkspaceSize failed. ERROR: %d\n", ret);
@@ -173,6 +182,8 @@ void CleanupResources(TensorResources& resources, void* workspaceAddr,
     if (resources.lastCumsumTensor) aclDestroyTensor(resources.lastCumsumTensor);
     if (resources.errorTensor) aclDestroyTensor(resources.errorTensor);
     if (resources.lastIdsTensor) aclDestroyTensor(resources.lastIdsTensor);
+    if (resources.alphaTensor)
+        aclDestroyTensor(resources.alphaTensor);
 
     if (resources.gsDeviceAddr) aclrtFree(resources.gsDeviceAddr);
     if (resources.tileCoordsDeviceAddr) aclrtFree(resources.tileCoordsDeviceAddr);
@@ -184,6 +195,8 @@ void CleanupResources(TensorResources& resources, void* workspaceAddr,
     if (resources.lastCumsumDeviceAddr) aclrtFree(resources.lastCumsumDeviceAddr);
     if (resources.errorDeviceAddr) aclrtFree(resources.errorDeviceAddr);
     if (resources.lastIdsDeviceAddr) aclrtFree(resources.lastIdsDeviceAddr);
+    if (resources.alphaDeviceAddr)
+        aclrtFree(resources.alphaDeviceAddr);
 
     if (workspaceAddr) aclrtFree(workspaceAddr);
     if (stream) aclrtDestroyStream(stream);
@@ -218,6 +231,32 @@ bool CheckEmptyTileColor(const TensorResources& resources,
         }
     }
     LOG_PRINT("empty-tile color check passed\n");
+    return true;
+}
+
+
+// 前向 alpha 输出校验：alpha 必须等于 1 - exp(lastCumsum)；空 tile 时 lastCumsum=0
+// 因而 alpha 必须为 0。
+bool CheckAlphaMatchesLastCumsum(const TensorResources &resources, int64_t plane)
+{
+    std::vector<float> alpha(plane, 0.0f);
+    std::vector<float> lc(plane, 0.0f);
+    int copyRet = aclrtMemcpy(alpha.data(), plane * sizeof(float), resources.alphaDeviceAddr, plane * sizeof(float),
+                              ACL_MEMCPY_DEVICE_TO_HOST);
+    if (!CHECK_RET(copyRet == ACL_SUCCESS))
+        return false;
+    copyRet = aclrtMemcpy(lc.data(), plane * sizeof(float), resources.lastCumsumDeviceAddr, plane * sizeof(float),
+                          ACL_MEMCPY_DEVICE_TO_HOST);
+    if (!CHECK_RET(copyRet == ACL_SUCCESS))
+        return false;
+    for (int64_t i = 0; i < plane; ++i) {
+        const float expect = 1.0f - std::exp(lc[i]);
+        if (std::fabs(alpha[i] - expect) > 1e-5f) {
+            LOG_PRINT("alpha mismatch: idx=%ld got=%f expect=%f\n", static_cast<long>(i), alpha[i], expect);
+            return false;
+        }
+    }
+    LOG_PRINT("alpha == 1-exp(lastCumsum) check passed\n");
     return true;
 }
 
@@ -258,7 +297,8 @@ int main() {
 
     PrintResult<float>(colorShape, &resources.colorDeviceAddr, "color(bg=on)");
     // 断言失败必须非 0 退出，不能被后续用例覆盖为成功（避免 CI 假绿）。
-    if (!CheckEmptyTileColor(resources, colorShape, {0.25f, 0.5f, 0.75f})) {
+    if (!CheckEmptyTileColor(resources, colorShape, {0.25f, 0.5f, 0.75f}) ||
+        !CheckAlphaMatchesLastCumsum(resources, colorShape[1] * colorShape[2])) {
         CleanupResources(resources, workspaceAddr, stream, deviceId);
         return ACL_ERROR_FAILURE;
     }
@@ -281,7 +321,8 @@ int main() {
     }
     PrintResult<float>(colorShape, &resources.colorDeviceAddr, "color(bg=off)");
     // 关闭特性必须保持零退化，不能只打印不校验。
-    if (!CheckEmptyTileColor(resources, colorShape, {0.0f, 0.0f, 0.0f})) {
+    if (!CheckEmptyTileColor(resources, colorShape, {0.0f, 0.0f, 0.0f}) ||
+        !CheckAlphaMatchesLastCumsum(resources, colorShape[1] * colorShape[2])) {
         CleanupResources(resources, workspaceAddr, stream, deviceId);
         return ACL_ERROR_FAILURE;
     }

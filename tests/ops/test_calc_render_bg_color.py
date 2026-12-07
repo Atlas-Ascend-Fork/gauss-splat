@@ -227,7 +227,7 @@ class TestCalcRenderBgColor(TestCase):
             self.inputs.conics_2.unsqueeze(0), self.inputs.opacities.squeeze(-1).unsqueeze(0),
             self.inputs.colors.transpose(0, 1), self.inputs.depths[None, :],
         ], dim=0).T.contiguous()
-        _, _, last_cumsum, _, _ = gsplat_c.calc_render_fwd_clip_last_ids(
+        _, _, last_cumsum, _, _, _ = gsplat_c.calc_render_fwd_clip_last_ids(
             gs, self.inputs.pix_coords, self._lb_sched(),
             self.inputs.sorted_gs_ids.to(torch.int64), self.bg)
         trans = torch.exp(last_cumsum)
@@ -289,13 +289,14 @@ class TestCalcRenderBgColor(TestCase):
             inp.conics_0.unsqueeze(0), inp.conics_1.unsqueeze(0), inp.conics_2.unsqueeze(0),
             inp.opacities.squeeze(-1).unsqueeze(0), inp.colors.transpose(0, 1), inp.depths[None, :],
         ], dim=0).T.contiguous()
-        color, depth, last_cumsum, _, last_ids = gsplat_c.calc_render_fwd_clip_last_ids(
+        color, depth, last_cumsum, _, last_ids, alpha = gsplat_c.calc_render_fwd_clip_last_ids(
             gs, inp.pix_coords, offsets, torch.zeros(0, dtype=torch.int64).npu(), self.bg)
 
         expect_color = self.bg[:, None, None].expand_as(color)
         self._assert_allclose(expect_color, color, rtol=1e-6, atol=1e-6)
         self._assert_allclose(torch.zeros_like(depth), depth, rtol=0.0, atol=1e-6)
         self._assert_allclose(torch.zeros_like(last_cumsum), last_cumsum, rtol=0.0, atol=1e-6)
+        self._assert_allclose(torch.zeros_like(alpha), alpha, rtol=0.0, atol=0.0)
         self.assertTrue(bool((last_ids == 0).all()))
 
     def test_multibatch_forward_matches_reference(self):
@@ -318,7 +319,7 @@ class TestCalcRenderBgColor(TestCase):
                 inputs.conics_2.unsqueeze(0), inputs.opacities.squeeze(-1).unsqueeze(0),
                 inputs.colors.transpose(0, 1), inputs.depths[None, :],
             ], dim=0).T.contiguous()
-            _, _, last_cumsum, _, _ = gsplat_c.calc_render_fwd_clip_last_ids(
+            _, _, last_cumsum, _, _, _ = gsplat_c.calc_render_fwd_clip_last_ids(
                 gs, inputs.pix_coords, self._lb_sched(), inputs.sorted_gs_ids.to(torch.int64), self.bg)
             trans = torch.exp(last_cumsum)
             expect = color0 + trans.unsqueeze(0) * self.bg[:, None, None]
@@ -385,10 +386,44 @@ class TestCalcRenderBgColor(TestCase):
             inp.conics_0.unsqueeze(0), inp.conics_1.unsqueeze(0), inp.conics_2.unsqueeze(0),
             inp.opacities.squeeze(-1).unsqueeze(0), inp.colors.transpose(0, 1), inp.depths[None, :],
         ], dim=0).T.contiguous()
-        color_b, depth_b, _, _, _ = gsplat_c.calc_render_fwd_clip_last_ids(
+        color_b, depth_b, _, _, _, _ = gsplat_c.calc_render_fwd_clip_last_ids(
             gs, inp.pix_coords, self._lb_sched(), inp.sorted_gs_ids.to(torch.int64), None)
         self.assertTrue(torch.equal(color_a, color_b))
         self.assertTrue(torch.equal(depth_a, depth_b))
+
+    # ------------------------------------------------------------------
+    # alpha 数值与 vAlpha 梯度
+    # ------------------------------------------------------------------
+    def test_alpha_matches_reference(self):
+        inp = self.inputs
+        _, _, alpha = calc_render(
+            inp.means2d.transpose(0, 1), inp.conics_0, inp.conics_1, inp.conics_2,
+            inp.opacities.squeeze(dim=-1), inp.colors.transpose(0, 1), inp.depths[None, :],
+            inp.pix_coords, self._lb_sched(), inp.sorted_gs_ids,
+        )
+        _, _, ref_lc = reference_render(self.inputs, self.tile_size, None)
+        alpha_ref = 1.0 - torch.exp(ref_lc)
+        self._assert_allclose(alpha_ref, alpha, rtol=1e-5, atol=5e-7)
+
+    def test_valpha_gradient_matches_reference(self):
+        inp = self.inputs
+        params = (inp.means2d, inp.conics_0, inp.conics_1, inp.conics_2,
+                  inp.opacities, inp.colors, inp.depths)
+        _, _, alpha = calc_render(
+            inp.means2d.transpose(0, 1), inp.conics_0, inp.conics_1, inp.conics_2,
+            inp.opacities.squeeze(dim=-1), inp.colors.transpose(0, 1), inp.depths[None, :],
+            inp.pix_coords, self._lb_sched(), inp.sorted_gs_ids,
+        )
+        g_npu = torch.autograd.grad(alpha.mean(), params, retain_graph=True)
+        _, _, ref_lc = reference_render(inp, self.tile_size, None)
+        alpha_ref = 1.0 - torch.exp(ref_lc)
+        g_ref = torch.autograd.grad(alpha_ref.mean(), params, allow_unused=True)
+        for got, expect in zip(g_npu, g_ref):
+            if expect is None:
+                # alpha 与颜色/深度无关，梯度应为 0。
+                self.assertTrue(got is None or float(got.abs().max()) < 1e-8)
+            else:
+                self._assert_allclose(expect, got, rtol=1e-4, atol=1e-6)
 
     def _assert_allclose(self, expect, got, rtol, atol):
         expect_np = expect.detach().cpu().numpy() if torch.is_tensor(expect) else np.asarray(expect)
@@ -454,7 +489,7 @@ class TestCalcRenderBgColor(TestCase):
                            inp.pix_coords,
                            self._lb_sched(),
                            inp.sorted_gs_ids,
-                           bg_color)
+                           bg_color)[:2]
 
     def _ref_forward(self, bg_color):
         return reference_render(self.inputs, self.tile_size, bg_color)

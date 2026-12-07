@@ -76,6 +76,25 @@ python train.py --data_dir data/360_v2/garden --result_dir results/garden --is-c
 
 Checkpoint 始终以 N-first 规范格式保存，加载时按当前开关自动转换；PLY 导出也始终写 N-first。
 
+## Mask 监督训练与评估
+
+物体级 mask 监督（A5 / `clip_lastids` 后端）：
+
+```bash
+python train.py --data_dir /path/to/newplant9 --data_factor 1 \
+  --result_dir results/newplant9_mask \
+  --use-mask --mask-dir masks --mask-ext JPG \
+  --mask-alpha-lambda 1.0 --use-random-bg --no-densify
+```
+
+- mask 文件按图片文件名去扩展名匹配：`<data_dir>/<mask_dir>/<image_stem>.<mask_ext>`；缺失 mask 的图训练时按普通图处理、评估时跳过。
+- 建议使用 mask 时同时开启随机背景（`--use-random-bg`，默认开启；GT 与渲染使用同一颜色）；颜色/SSIM 只在前景计算，并对 `alpha` 加监督（`--mask-alpha-lambda`）。代码不做强制，由调用方决定。
+- mask 监督目前要求 `--batch-size 1`（部分图缺 mask 时默认 collate 无法处理）。
+- 评估只统计带 mask 的图，背景固定为 `--random-bg-eval-value`（默认 0.5 灰），额外输出 `PSNR_mask`、`mask_iou`、`mask_dice`（三者统一使用 GT mask）。
+- A5 `clip_lastids` 下渲染会返回逐像素 `alpha`（`alpha = 1 - T_K`），反向可接收 `∂L/∂alpha`；默认 `--no-use-mask` 路径与原流程一致。
+
+> 性能参考（newplant9，全分辨率，38469 高斯）：非 mask 训练单步性能与基线下游持平；mask 模式反向算子约 +4.6ms（VEC/SIMT bound，主要来自逐像素×逐高斯的背景色/alpha 梯度项）。
+
 ### `max_n_gaussian` 作用说明
 
 `--max-n-gaussian`（对应 `Config.max_n_gaussian`）用于覆盖 densify Strategy 的 `cap_max`：

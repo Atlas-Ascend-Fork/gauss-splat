@@ -56,6 +56,35 @@ def _to_CN2(t):
     return t
 
 
+def _masked_l1(pred, gt, mask):
+    """掩码加权 L1：pred/gt [B,C,H,W]，mask [B,1,H,W]。"""
+    denom = mask.sum(dim=(-1, -2)) + 1.0
+    numer = ((pred - gt).abs() * mask).sum(dim=(-1, -2))
+    return (numer / denom).mean()
+
+
+def _masked_ssim(img1, img2, mask, window_size=11, sigma=0.75):
+    """掩码加权 SSIM：img1/img2 [B,C,H,W]，mask [B,1,H,W]（arch35 fused 实现）。
+
+    FusedSSIM 返回逐通道 ssim_map [B,C,H,W]，numer 已按通道求和，因此 denom
+    只需除以掩码像素数（不能再乘通道数，否则会被额外缩小 C 倍）。
+    """
+    from gauss_splat.ops.fused_ssim import FusedSSIM, make_ssim_weight
+    weight = make_ssim_weight(window_size, sigma, img1.device, img1.dtype)
+    ssim_map = FusedSSIM.apply(img1.contiguous(), img2.contiguous(),
+                               weight, window_size)
+    numer = (ssim_map * mask).sum(dim=(-1, -2))
+    denom = mask.sum(dim=(-1, -2)) + 1.0
+    return (numer / denom).mean()
+
+
+def _psnr_masked(pred, gt, mask):
+    """按图、按通道计算掩码 PSNR（pred/gt [B,C,H,W]，mask [B,1,H,W]）。"""
+    mask_sum = mask.sum(dim=(2, 3), keepdim=True).clamp_min(1e-6)   # [B,1,1,1]
+    mse = ((pred - gt) ** 2 * mask).sum(dim=(2, 3), keepdim=True) / mask_sum  # [B,C,1,1]
+    return (10.0 * torch.log10(1.0 / (mse + 1e-9))).mean()
+
+
 def _to_gaussian_data(splats: dict, is_channel_first: bool = False) -> GaussianData:
     colors = splats["sh"]
     if is_channel_first:
@@ -106,12 +135,22 @@ class Runner:
         self.world_size = world_size
         self.device = f"npu:{local_rank}"
 
+        # mask 监督依赖渲染 alpha 输出，仅 A5 / clip_lastids 后端支持。
+        if cfg.use_mask and not is_arch35():
+            raise RuntimeError(
+                "--use-mask requires the A5 (arch35) clip_lastids render backend")
+        if cfg.use_mask and cfg.batch_size != 1:
+            # 逐图 mask 缺失时不会写入 "mask" key，默认 collate 在 batch>1 时
+            # 会因 key 不一致报错；当前限制为 batch_size=1。
+            raise RuntimeError("--use-mask currently requires --batch-size 1")
+
         # Densify Strategy
         self.strategy_name = "adc" if is_arch35() else "default"
         self.strategy = None
 
         # Where to dump results.
         os.makedirs(cfg.result_dir, exist_ok=True)
+        print(f"[Runner] result_dir: {cfg.result_dir}", flush=True)
 
         # Setup output directories.
         self.ckpt_dir = f"{cfg.result_dir}/ckpts"
@@ -132,6 +171,8 @@ class Runner:
             factor=cfg.data_factor,
             normalize=cfg.normalize_world_space,
             test_every=cfg.test_every,
+            mask_dir=cfg.mask_dir if cfg.use_mask else None,
+            mask_ext=cfg.mask_ext,
         )
         self.trainset = Dataset(
             self.parser,
@@ -316,6 +357,15 @@ class Runner:
 
             if self.cfg.profiling and step == 0:
                 self.profiler.start()
+
+            # mask 监督：逐图前景掩码 + 随机背景（GT 与渲染用同一颜色）。
+            mask_gt = None
+            if cfg.use_mask and "mask" in data:
+                mask_gt = data["mask"].to(device).float().unsqueeze(-1)   # [1, H, W, 1]
+            bg_color = None
+            if cfg.use_mask and mask_gt is not None and cfg.use_random_bg:
+                bg_color = torch.rand(3, device=device)
+
             camera = CameraData(
                 width=width,
                 height=height,
@@ -326,7 +376,8 @@ class Runner:
                 sh_degree=sh_degree_to_use,
                 tile_size=self.cfg.tile_size,
                 channel_first=self.cfg.is_channel_first,
-                render_mode=render_mode
+                render_mode=render_mode,
+                bg_color=bg_color,
             )
             renders, render_depth, render_alphas, info =\
                 self.raserizer.ascend_rasterize_splats(self.splats, camera, config)
@@ -341,12 +392,35 @@ class Runner:
                 )
 
             # loss
-            l1loss = F.l1_loss(colors, pixels)
-            ssim_call, wnd_size = (fused_ssim, 11) if is_arch35() else (SSIM.ssim, 7)
-            ssimloss = 1.0 - ssim_call(
-                colors.permute(0, 3, 1, 2), pixels.permute(0, 3, 1, 2), window_size=wnd_size
-            )
+            mask_alphaloss = None
+            if cfg.use_mask and mask_gt is not None:
+                # GT 合成：前景为原图，背景替换为随机背景色。
+                pixels_gt = pixels * mask_gt
+                if bg_color is not None:
+                    pixels_gt = pixels_gt + bg_color.view(1, 1, 1, 3) * (1.0 - mask_gt)
+                # 颜色/SSIM 用预测 alpha 的 detach 做权重（不是 GT mask）。
+                loss_mask = render_alphas.detach().clamp(0.0, 1.0)
+                colors_p = colors.permute(0, 3, 1, 2)
+                pixels_gt_p = pixels_gt.permute(0, 3, 1, 2)
+                loss_mask_p = loss_mask.permute(0, 3, 1, 2)
+                l1loss = _masked_l1(colors_p, pixels_gt_p, loss_mask_p)
+                if is_arch35():
+                    ssimloss = 1.0 - _masked_ssim(
+                        colors_p, pixels_gt_p, loss_mask_p, window_size=11)
+                else:
+                    ssimloss = 1.0 - SSIM.ssim(colors_p, pixels_gt_p)
+                # alpha 监督：预测 alpha 对齐 GT mask。
+                mask_alphaloss = (render_alphas - mask_gt).abs().mean()
+            else:
+                pixels_gt = pixels
+                l1loss = F.l1_loss(colors, pixels)
+                ssim_call, wnd_size = (fused_ssim, 11) if is_arch35() else (SSIM.ssim, 7)
+                ssimloss = 1.0 - ssim_call(
+                    colors.permute(0, 3, 1, 2), pixels.permute(0, 3, 1, 2), window_size=wnd_size
+                )
             loss = l1loss * (1.0 - cfg.ssim_lambda) + ssimloss * cfg.ssim_lambda
+            if mask_alphaloss is not None:
+                loss = loss + cfg.mask_alpha_lambda * mask_alphaloss
             if cfg.depth_loss:
                 # query depths from depth map
                 points = torch.stack(
@@ -451,7 +525,7 @@ class Runner:
 
             # write images (gt and render)
             if world_rank == 0 and step % 800 == 0:
-                canvas = torch.cat([pixels, colors], dim=2).detach().cpu().numpy()
+                canvas = torch.cat([pixels_gt, colors], dim=2).detach().cpu().numpy()
                 canvas = canvas.reshape(-1, *canvas.shape[2:])
                 imageio.imwrite(
                     f"{self.render_dir}/train_rank{self.world_rank}.png",
@@ -463,6 +537,8 @@ class Runner:
                 self.writer.add_scalar("train/loss", loss.item(), step)
                 self.writer.add_scalar("train/l1loss", l1loss.item(), step)
                 self.writer.add_scalar("train/ssimloss", ssimloss.item(), step)
+                if mask_alphaloss is not None:
+                    self.writer.add_scalar("train/mask_alphaloss", mask_alphaloss.item(), step)
                 self.writer.add_scalar("train/num_GS", self.splats["means"].shape[self._n_dim], step)
                 self.writer.add_scalar("train/mem", mem, step)
                 if cfg.depth_loss:
@@ -541,6 +617,8 @@ class Runner:
             self.valset, batch_size=1, shuffle=False, num_workers=1
         )
         ellipse_time = 0
+        num_images = 0
+        skipped_no_mask = 0
         metrics = defaultdict(list)
         for i, data in enumerate(valloader):
             camtoworlds = data["camtoworld"].to(device)
@@ -548,6 +626,23 @@ class Runner:
             render_mode = "RGB"
             pixels = data["image"].to(device) / 255.0
             height, width = pixels.shape[1:3]
+
+            # mask 口径：无 mask 的验证图直接跳过；有 mask 时固定灰度背景。
+            mask_gt = None
+            if cfg.use_mask:
+                if "mask" not in data:
+                    skipped_no_mask += 1
+                    continue
+                mask_gt = data["mask"].to(device).float().unsqueeze(-1)   # [1,H,W,1]
+            bg_color = None
+            if cfg.use_mask and mask_gt is not None and cfg.use_random_bg:
+                bg_color = torch.full((3,), cfg.random_bg_eval_value, device=device)
+            if mask_gt is not None:
+                pixels_eval = pixels * mask_gt
+                if bg_color is not None:
+                    pixels_eval = pixels_eval + bg_color.view(1, 1, 1, 3) * (1.0 - mask_gt)
+            else:
+                pixels_eval = pixels
 
             torch_npu.npu.synchronize()
             tic = time.time()
@@ -561,19 +656,21 @@ class Runner:
                 sh_degree=cfg.sh_degree,
                 tile_size=self.cfg.tile_size,
                 channel_first=self.cfg.is_channel_first,
-                render_mode=render_mode
+                render_mode=render_mode,
+                bg_color=bg_color,
             )
             colors, depths, alphas, info = self.raserizer.ascend_rasterize_splats(
                 self.splats, camera, config
             )
             torch_npu.npu.synchronize()
             ellipse_time += time.time() - tic
+            num_images += 1
 
             colors = torch.clamp(colors, 0.0, 1.0)
             ###  nan
             colors = torch.nan_to_num(colors, nan=0.0, posinf=1e10, neginf=-1e10)
 
-            canvas_list = [pixels, colors]
+            canvas_list = [pixels_eval, colors]
 
             if world_rank == 0:
                 # write images
@@ -584,15 +681,33 @@ class Runner:
                     canvas,
                 )
 
-                pixels_p = pixels.permute(0, 3, 1, 2)  # [1, 3, H, W]
+                pixels_p = pixels_eval.permute(0, 3, 1, 2)  # [1, 3, H, W]
                 colors_p = colors.permute(0, 3, 1, 2)  # [1, 3, H, W]
                 metrics["psnr"].append(self.psnr(colors_p, pixels_p))
                 metrics["ssim"].append(self.ssim(colors_p, pixels_p))
                 metrics["lpips"].append(self.lpips(colors_p, pixels_p))
 
+                if mask_gt is not None:
+                    # PSNR_mask 与 IoU/Dice 统一使用 GT mask；按图、按通道计算。
+                    mask_gt_p = mask_gt.permute(0, 3, 1, 2).float()
+                    metrics["psnr_mask"].append(_psnr_masked(colors_p, pixels_p, mask_gt_p))
+                    pred = (alphas > 0.5).float()
+                    inter = (pred * mask_gt).sum()
+                    union = pred.sum() + mask_gt.sum() - inter
+                    metrics["mask_iou"].append(inter / union.clamp_min(1.0))
+                    metrics["mask_dice"].append(
+                        2.0 * inter / (pred.sum() + mask_gt.sum()).clamp_min(1.0)
+                    )
+
         if world_rank == 0:
             total_render_time = ellipse_time
-            ellipse_time /= len(valloader)
+            if num_images == 0:
+                print(
+                    f"[eval] no images evaluated (skipped_no_mask={skipped_no_mask})",
+                    flush=True,
+                )
+                return 0.0, 0
+            ellipse_time /= num_images
 
             stats = {k: torch.stack(v).mean().item() for k, v in metrics.items()}
             stats.update(
@@ -601,11 +716,20 @@ class Runner:
                     "num_GS": self.splats["means"].shape[self._n_dim],
                 }
             )
-            print(
+            msg = (
                 f"PSNR: {stats['psnr']:.3f}, SSIM: {stats['ssim']:.4f}, LPIPS: {stats['lpips']:.3f} "
                 f"Time: {stats['ellipse_time']:.3f}s/image "
                 f"Number of GS: {stats['num_GS']}"
             )
+            if "mask_iou" in stats:
+                msg += (
+                    f", PSNR_mask: {stats['psnr_mask']:.3f}, "
+                    f"mask_iou: {stats['mask_iou']:.4f}, "
+                    f"mask_dice: {stats['mask_dice']:.4f}"
+                )
+                if skipped_no_mask:
+                    msg += f" (skipped_no_mask={skipped_no_mask})"
+            print(msg)
             # save stats as json
             with open(f"{self.stats_dir}/{stage}_step{step:04d}.json", "w") as f:
                 json.dump(stats, f)
@@ -614,7 +738,7 @@ class Runner:
                 self.writer.add_scalar(f"{stage}/{k}", v, step)
             self.writer.flush()
             # ===== [Profiling 修改] 开始：eval 返回 total_render_time =====
-            return total_render_time, len(valloader)
+            return total_render_time, num_images
             # ===== [Profiling 修改] 结束 =====
         return 0.0, 0
 

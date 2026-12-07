@@ -35,13 +35,11 @@
 #include "bwd_constants.h"
 namespace NsCalcRenderBwdClipLastids {
 // Macro to call BwdSimtPixel with gsAttr row fields.
-#define BWD_PIX_CALL(S, PX, PY, VR, VG, VB, VD, ROW, BUF, CALC_AM, CALC_GA) \
-    BwdSimtPixel<HasBg>(BUF, ROW, PX, PY, \
-        BUF[ROW+ATTR_CONIC_0], BUF[ROW+ATTR_CONIC_1], \
-        BUF[ROW+ATTR_CONIC_2], BUF[ROW+ATTR_OPACITY], \
-        BUF[ROW+ATTR_COLOR_R], BUF[ROW+ATTR_COLOR_G], \
-        BUF[ROW+ATTR_COLOR_B], BUF[ROW+ATTR_DEPTH], \
-        VR, VG, VB, VD, S, CALC_AM, CALC_GA)
+#define BWD_PIX_CALL(S, PX, PY, VR, VG, VB, VD, ROW, BUF, CALC_AM, CALC_GA)                                            \
+    BwdSimtPixel<HasBg, HasVAlpha>(BUF, ROW, PX, PY, BUF[ROW + ATTR_CONIC_0], BUF[ROW + ATTR_CONIC_1],                 \
+                                   BUF[ROW + ATTR_CONIC_2], BUF[ROW + ATTR_OPACITY], BUF[ROW + ATTR_COLOR_R],          \
+                                   BUF[ROW + ATTR_COLOR_G], BUF[ROW + ATTR_COLOR_B], BUF[ROW + ATTR_DEPTH], VR, VG,    \
+                                   VB, VD, S, CALC_AM, CALC_GA)
 
 // Per-pixel mutable state extracted from BwdSimtCompute to keep the function
 // under the 50-line codecheck limit. All gradient accumulators and
@@ -57,6 +55,7 @@ struct PixelState {
     float grad_abs_x, grad_abs_y;     // per-gaussian sum |dL/dx|, |dL/dy|
     bool valid;                       // pixel still active for this gaussian
     float vTbg, tFinal;               // bg_color path seeds (HasBg only)
+    float vAlpha;                     // alpha 梯度种子（useVAlpha 时有效）
 #if GS_BWD_TRANS_MUL
     float trans;                      // multiplicative reverse transmittance
 #else
@@ -65,11 +64,10 @@ struct PixelState {
 };
 
 // Read per-pixel UB state into PixelState.
-template<bool HasBg>
-__simt_callee__ __aicore__ inline void InitPixelState(
-    PixelState& s, int pix,
-    __ubuf__ float* cumsumBufUb, __ubuf__ float* lastCumsumUb,
-    __ubuf__ float* errorUb, __ubuf__ float* tFinalUb, bool firstBatch)
+template <bool HasBg, bool HasVAlpha>
+__simt_callee__ __aicore__ inline void
+InitPixelState(PixelState &s, int pix, __ubuf__ float *cumsumBufUb, __ubuf__ float *lastCumsumUb,
+               __ubuf__ float *errorUb, __ubuf__ float *tFinalUb, __ubuf__ float *vAlphaUb, bool firstBatch)
 {
     s = {};
     s.cumR = cumsumBufUb[CUMSUM_R_OFFSET+pix];
@@ -83,7 +81,18 @@ __simt_callee__ __aicore__ inline void InitPixelState(
 #else
     s.sum = lastCumsumUb[pix]; s.err = errorUb[pix];
 #endif
-    if constexpr (HasBg) { s.tFinal = tFinalUb[pix]; }
+    // 编译期开关：两路信号都关闭时整段消除，tFinal/vAlpha 不会被读取
+    // （调用方在该情形传 nullptr，不会触发 fault 340）。
+    if constexpr (HasBg || HasVAlpha) {
+        if (tFinalUb != nullptr) {
+            s.tFinal = tFinalUb[pix];
+        }
+    }
+    if constexpr (HasVAlpha) {
+        if (vAlphaUb != nullptr) {
+            s.vAlpha = vAlphaUb[pix];
+        }
+    }
 }
 
 // Write per-pixel state back to UB.
@@ -105,13 +114,11 @@ __simt_callee__ __aicore__ inline void WriteBackPixel(
 
 // Per-pixel gradient computation for one gaussian row. Extracted to keep
 // BwdSimtCompute under the 50-line codecheck limit.
-template<bool HasBg>
-__simt_callee__ __aicore__ inline void BwdSimtPixel(
-    __ubuf__ float* gsAttrBatchUb, int row, float px, float py,
-    float c0, float c1, float c2, float opacity,
-    float cr, float cg, float cb, float cd,
-    float vr, float vg, float vb, float vd, PixelState& s,
-    bool calcAlphaMax, bool calcGradAbs)
+template <bool HasBg, bool HasVAlpha>
+__simt_callee__ __aicore__ inline void BwdSimtPixel(__ubuf__ float *gsAttrBatchUb, int row, float px, float py,
+                                                    float c0, float c1, float c2, float opacity, float cr, float cg,
+                                                    float cb, float cd, float vr, float vg, float vb, float vd,
+                                                    PixelState &s, bool calcAlphaMax, bool calcGradAbs)
 {
     const float dx = gsAttrBatchUb[row+ATTR_MEAN_X] - px;
     const float dy = gsAttrBatchUb[row+ATTR_MEAN_Y] - py;
@@ -123,9 +130,7 @@ __simt_callee__ __aicore__ inline void BwdSimtPixel(
     s.max_alpha=0; s.grad_abs_x=0; s.grad_abs_y=0;
     if (s.valid) {
         const float oneMinus = 1.0f - alpha;
-#if (GS_BWD_TRANS_MUL || GS_BWD_VA_FACTOR)
         const float inv = 1.0f / oneMinus;
-#endif
 #if GS_BWD_TRANS_MUL
         s.trans = s.trans * inv;
         const float transm = s.trans;
@@ -149,7 +154,14 @@ __simt_callee__ __aicore__ inline void BwdSimtPixel(
                  + (transm*cb-s.cumB/oneMinus)*vb
                  + (transm*cd-s.cumD/oneMinus)*vd;
 #endif
-        if constexpr (HasBg) { va += -s.vTbg * s.tFinal / oneMinus; }
+        // alpha = 1 - T_K ⇒ ∂alpha/∂alpha_i = T_K / (1 - alpha_i)。
+        // 编译期开关：HasVAlpha=false 时该支路完全不生成（非 mask 零开销）。
+        if constexpr (HasVAlpha) {
+            va += s.vAlpha * s.tFinal * inv;
+        }
+        if constexpr (HasBg) {
+            va += -s.vTbg * s.tFinal * inv;
+        }
         if (raw > ALPHA_UPPER_BOUND) { va=0.0f; weight=0.0f; }
         s.vo = va*weight;
         const float vw = -opacity*s.vo;
@@ -248,10 +260,9 @@ __simt_callee__ __aicore__ inline void AccumulatePixelGradient(
 }
 
 // All warp votes stay outside the per-lane validity branches.
-template<bool HasBg>
-__simt_callee__ __aicore__ inline bool ComputePixelGradients(
-    PixelState* pixels, int t, __ubuf__ float* gsAttrBatchUb, PixelState& partial,
-    bool calcAlphaMax, bool calcGradAbs)
+template <bool HasBg, bool HasVAlpha>
+__simt_callee__ __aicore__ inline bool ComputePixelGradients(PixelState *pixels, int t, __ubuf__ float *gsAttrBatchUb,
+                                                             PixelState &partial, bool calcAlphaMax, bool calcGradAbs)
 {
     bool contributed = false;
     const int row = t * GS_ATTR_STRIDE;
@@ -319,17 +330,13 @@ __simt_callee__ __aicore__ inline void ScatterGradient(
 // strides remain THREAD_NUM in both variants; they are not blockDim strides.
 // bg_color 特性：bgColorUb 为前向叠加过的同一份背景色 [3]，
 // HasBg=false 时整条背景色梯度路径不执行（输出与改动前逐位一致）。
-template <int Threads, bool HasBg>
+template <int Threads, bool HasBg, bool HasVAlpha>
 __simt_vf__ __aicore__ __launch_bounds__(Threads) inline void BwdSimtCompute(
-    __ubuf__ float *tileCoordXUb, __ubuf__ float *tileCoordYUb,
-    __ubuf__ float *gsAttrBatchUb, __ubuf__ float *vColorDepthUb,
-    __ubuf__ float *lastCumsumUb, __ubuf__ float *errorUb,
-    __ubuf__ float *cumsumBufUb, __ubuf__ int32_t *lastIdsUb,
-    __ubuf__ int64_t *scalarParamsUb, __ubuf__ int64_t *gsIdsBatchUb,
-    __ubuf__ float *accUb,
-    __gm__ float *vGsGm, __gm__ float *alphaMaxGm, __gm__ float *gradAbsGm,
-    __ubuf__ float *bgColorUb, __ubuf__ float *tFinalUb,
-    bool calcAlphaMax, bool calcGradAbs)
+    __ubuf__ float *tileCoordXUb, __ubuf__ float *tileCoordYUb, __ubuf__ float *gsAttrBatchUb,
+    __ubuf__ float *vColorDepthUb, __ubuf__ float *lastCumsumUb, __ubuf__ float *errorUb, __ubuf__ float *cumsumBufUb,
+    __ubuf__ int32_t *lastIdsUb, __ubuf__ int64_t *scalarParamsUb, __ubuf__ int64_t *gsIdsBatchUb,
+    __ubuf__ float *accUb, __gm__ float *vGsGm, __gm__ float *alphaMaxGm, __gm__ float *gradAbsGm,
+    __ubuf__ float *bgColorUb, __ubuf__ float *tFinalUb, __ubuf__ float *vAlphaUb, bool calcAlphaMax, bool calcGradAbs)
 {
     const int tid = static_cast<int>(AscendC::Simt::GetThreadIdx());
     const int lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
@@ -342,7 +349,8 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) inline void BwdSimtCompute(
     for (int p = 0; p < PIXEL_PER_THREAD; ++p) {
         const int pix = tid + p * Threads;
         auto& pixel = pixels[p];
-        InitPixelState<HasBg>(pixel, pix, cumsumBufUb, lastCumsumUb, errorUb, tFinalUb, firstBatch);
+        InitPixelState<HasBg, HasVAlpha>(pixel, pix, cumsumBufUb, lastCumsumUb, errorUb, tFinalUb, vAlphaUb,
+                                         firstBatch);
         pixel.lastRel = static_cast<int64_t>(lastIdsUb[pix]) - batchStart;
         pixel.vr = vColorDepthUb[VCOLOR_R_OFFSET + pix];
         pixel.vg = vColorDepthUb[VCOLOR_G_OFFSET + pix];
@@ -357,7 +365,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) inline void BwdSimtCompute(
     ClearBatchAccumulator<Threads>(accUb, batchSize, tid);
     for (int t = batchSize - 1; t >= 0; --t) {
         PixelState partial = {};
-        if (ComputePixelGradients<HasBg>(pixels, t, gsAttrBatchUb, partial, calcAlphaMax, calcGradAbs)) {
+        if (ComputePixelGradients<HasBg, HasVAlpha>(pixels, t, gsAttrBatchUb, partial, calcAlphaMax, calcGradAbs)) {
             MergeWarpPartials(accUb, batchSize - 1 - t, lane,
                               partial.vx, partial.vy, partial.vc0, partial.vc1, partial.vc2,
                               partial.vo, partial.r, partial.g, partial.b, partial.d,

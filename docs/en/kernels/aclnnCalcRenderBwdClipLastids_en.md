@@ -66,6 +66,14 @@ $$
 
 During the reverse traversal this term is exactly distributed to each Gaussian via the suffix transmittance factor $\prod_{j>i}(1-\alpha_j)$ and then propagated to the opacity, position, and covariance parameters through $g_\alpha$. The aclnn/kernel operator itself does not produce a background-color gradient; the Python autograd wrapper returns `dL/dbg = Σ T_K·v_color` when `bg_color.requires_grad=True`, otherwise `None`.
 
+When the optional input `vAlpha` is provided (alpha-gradient entry), the forward relation `alpha = 1 - T_K` gives:
+
+$$
+g_\alpha \mathrel{+}= v_\alpha \cdot T_K/(1-\alpha_i) = v_\alpha \cdot T_{i-1}\cdot\prod_{j>i}(1-\alpha_j)
+$$
+
+This term shares the suffix transmittance factor with the background term and propagates to the opacity/position/covariance parameters through $g_\alpha$; it is exactly 0 when `vAlpha` is not provided.
+
 When $o \cdot w$ exceeds the upper bound 0.999 ($\alpha$ is clipped), the opacity, position, and conic gradients are treated as invalid (0), while the color/depth gradients are still accumulated as $\alpha T_{i-1} v$; when $\alpha$ falls below the validity threshold $\frac{1}{255}$, all gradients of that Gaussian sphere are treated as invalid (0). The results of all pixels are atomically accumulated by Gaussian sphere ID to obtain the final $v\_Gs$. The output $v\_Gs$ is cooperatively zeroed inside the operator, so the caller does not need to pre-zero it. When background is enabled, the background color added in the forward pass and the one used by the reverse correction must be the same value, otherwise a systematic gradient bias is introduced.
 
 
@@ -98,6 +106,7 @@ aclnnStatus aclnnCalcRenderBwdClipLastidsGetWorkspaceSize(
     const aclTensor *gsIds,
     const aclTensor *lastIds,
     const aclTensor *bgColorOptional,
+    const aclTensor *vAlphaOptional,
     int32_t          supportFeatures,
     const aclTensor *vGs,
     const aclTensor *alphaMax,
@@ -356,10 +365,11 @@ aclnnStatus aclnnCalcRenderBwdClipLastids(
 - tileCoords must be 3-dimensional with the second dimension equal to 2, and the third dimension (nPixel) is fixed at 1024.
 - offsets and gsIds must be 1-dimensional; for non-empty tiles, the length of offsets (vectorNum + 2*tileNum) must be greater than 2*tileNum.
 - vColor, vDepth, lastCumsum, error, and lastIds must share the same pixel grid (tileNum, 1024) with tileCoords; otherwise the first-stage interface returns a shape_mismatch error.
+- vAlpha is an optional input; when provided its shape must be (tileNum, 1024) or (1, tileNum, 1024), dtype FLOAT. Omitting it disables alpha-gradient computation.
 - This operator must be used together with calc_render_fwd_clip_last_ids: `gs`, `tileCoords`, `offsets`, and `gsIds` are the same as the forward inputs; `lastCumsum`, `error`, and `lastIds` must be the corresponding forward outputs; and `vDepth` is obtained by adding a channel dimension to the forward `depth`.
 - The output vGs is cooperatively zeroed inside the operator before accumulation, so the caller does not need to pre-zero it.
 - alphaMax and gradAbs are required outputs of type FLOAT; when the corresponding bit is off an empty tensor ({0}) is allowed, and when on `alphaMax` has shape (nGauss) and `gradAbs` has shape (2, nGauss) in axis-major layout: `gradAbs[0*nGauss + gid]` is the x component and `gradAbs[1*nGauss + gid]` is the y component.
-- `support_features` is the feature-switch attribute (default 0; aclnn callers must pass it): `1 << 2` enables `alphaMax` and `1 << 3` enables `gradAbs`. When a bit is off, the corresponding output is neither computed nor written and an empty tensor ({0}) may be passed; when on, a correctly-shaped buffer is required (enforced by host tiling). The `gauss_splat` C++ wrapper (csrc) sets this attribute automatically based on whether `alphaMax`/`gradAbs` are passed (using a temporary buffer when absent); direct aclnn callers must set it explicitly. The kernel parses the mask bit by bit, so new features only need a new bit definition.
+- `support_features` is the feature-switch attribute (default 0; aclnn callers must pass it): `1 << 2` enables `alphaMax`, `1 << 3` enables `gradAbs`, and `1 << 4` enables `vAlpha` (alpha-gradient entry). When a bit is off, the corresponding output is neither computed nor written and an empty tensor ({0}) may be passed; when on, a correctly-shaped buffer is required (enforced by host tiling). The `gauss_splat` C++ wrapper (csrc) sets this attribute automatically based on whether `alphaMax`/`gradAbs` are passed (using a temporary buffer when absent); direct aclnn callers must set it explicitly. The kernel parses the mask bit by bit, so new features only need a new bit definition.
 - The caller must zero an enabled alphaMax/gradAbs once before the backward pass; the operator only performs atomic max/add. For multi-view rendering each view writes its own slice of the shared buffer.
 - For empty tensors (tileNum == 0 or nGauss == 0), the output vGs is all zeros.
 

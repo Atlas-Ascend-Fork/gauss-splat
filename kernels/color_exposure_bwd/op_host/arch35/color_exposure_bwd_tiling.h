@@ -29,6 +29,7 @@ BEGIN_TILING_DATA_DEF(ColorExposureBwdTilingData)
     TILING_DATA_FIELD_DEF(uint32_t, numLcore);
     TILING_DATA_FIELD_DEF(uint32_t, blockDim);
     TILING_DATA_FIELD_DEF(uint32_t, taskNumPerLoop);
+    TILING_DATA_FIELD_DEF(uint32_t, vfThreads);
     TILING_DATA_FIELD_DEF(uint64_t, ubTotalSize);
 END_TILING_DATA_DEF;
 

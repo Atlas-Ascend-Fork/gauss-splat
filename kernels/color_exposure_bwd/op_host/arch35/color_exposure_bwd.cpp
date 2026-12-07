@@ -40,6 +40,8 @@ constexpr uint32_t SF_CALC_EXP_GRAD = (1 << 1);
 constexpr uint32_t SF_USE_GRID = (1 << 2);
 constexpr uint32_t DCACHE_SIZE = 32 * 1024;
 constexpr uint32_t MAX_GRID_DIMS = 16 * 16 * 8 * 12;
+constexpr uint32_t VF_WARP_SIZE = 32;
+constexpr uint32_t VF_MAX_THREADS = 1024;
 }
 
 namespace optiling {
@@ -157,6 +159,10 @@ static ge::graphStatus CalcColorExposureBwdTilingData(gert::TilingContext* conte
     // makes kernel buffers 221968B > 221184B usable UB.
     taskNumPerLoop = static_cast<int32_t>(taskNumPerLoop / ALIGN_VALUE * ALIGN_VALUE);
 
+    uint32_t vfThreads = (taskNumPerLoop + VF_WARP_SIZE - 1) / VF_WARP_SIZE * VF_WARP_SIZE;
+    vfThreads = vfThreads > VF_MAX_THREADS ? VF_MAX_THREADS : vfThreads;
+    vfThreads = vfThreads < VF_WARP_SIZE ? VF_WARP_SIZE : vfThreads;
+
     tiling.set_totalTaskNum(totalTaskNum);
     tiling.set_tailNum(tailNum);
     tiling.set_taskNumPerScore(taskNumPerScore);
@@ -165,6 +171,7 @@ static ge::graphStatus CalcColorExposureBwdTilingData(gert::TilingContext* conte
     tiling.set_numLcore(numLcore);
     tiling.set_taskNumPerLoop(taskNumPerLoop);
     tiling.set_blockDim(blockDim);
+    tiling.set_vfThreads(vfThreads);
     tiling.set_ubTotalSize(ubTotalSize);
 
     return ge::GRAPH_SUCCESS;
@@ -204,7 +211,9 @@ static ge::graphStatus TilingForColorExposureBwd(gert::TilingContext* context)
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
     context->SetBlockDim(blockDim);
-    context->SetTilingKey(1);
+    uint32_t tilingKey = (tiling.get_supportFeatures() & SF_USE_GRID) != 0 ? 1 : 2;
+    tilingKey += (tiling.get_supportFeatures() & SF_CALC_EXP_GRAD) != 0 ? 2 : 0;
+    context->SetTilingKey(tilingKey);
     size_t systemWorkspaceSize = platformInfo.GetLibApiWorkSpaceSize();
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     currentWorkspace[0] = systemWorkspaceSize;

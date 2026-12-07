@@ -139,10 +139,10 @@ static ge::graphStatus CalcColorExposureFwdTilingData(gert::TilingContext* conte
     expSize = (expSize + bcSize) * FLOAT_SIZE;
     uint32_t bufferSize = 0;
     if (useGrid) {
-        // colors input/output, ids, means2d, grey, exposure
+        // colors input/output, means2d, ids/weight, exposure
         expSize += DCACHE_SIZE;
         context->SetDynUBufSize(ubTotalSize - DCACHE_SIZE);
-        bufferSize = COLOR_NUM * 2 * 2 + 8;
+        bufferSize = COLOR_NUM * 2 * 2 + 10;
     } else {
         // colors input/output
         bufferSize = COLOR_NUM * 2 * 2;
@@ -197,7 +197,8 @@ static ge::graphStatus TilingForColorExposureFwd(gert::TilingContext* context)
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
     context->SetBlockDim(blockDim);
-    context->SetTilingKey(1);
+    // key 1 = grid mode, key 2 = global mode; kernel specializes UseGrid per key
+    context->SetTilingKey((tiling.get_supportFeatures() & SF_USE_GRID) != 0 ? 1 : 2);
     size_t systemWorkspaceSize = platformInfo.GetLibApiWorkSpaceSize();
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     currentWorkspace[0] = systemWorkspaceSize;

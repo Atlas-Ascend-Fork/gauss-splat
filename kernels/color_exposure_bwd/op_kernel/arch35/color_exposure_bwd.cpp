@@ -21,6 +21,7 @@ constexpr uint32_t SF_USE_GRID = (1 << 2);
 
 constexpr uint32_t THREAD_NUM = 1024;
 constexpr uint32_t FLOAT_SIZE = 4;
+template <bool USE_GRID, bool CALC_EXP_GRAD>
 class ColorExposureBwd {
 public:
     __aicore__ inline ColorExposureBwd()
@@ -35,8 +36,6 @@ public:
         gridHeight_ = tiling_data->gridHeight;
         gridDepth_ = tiling_data->gridDepth;
         clamp_ = ((tiling_data->supportFeatures & SF_USE_CLAMP) != 0);
-        calcExpGrad_ = ((tiling_data->supportFeatures & SF_CALC_EXP_GRAD) != 0);
-        useGrid_ = ((tiling_data->supportFeatures & SF_USE_GRID) != 0);
         totalTaskNum_ = tiling_data->totalTaskNum;
         tailNum_ = tiling_data->tailNum;
         taskNumPerScore_ = tiling_data->taskNumPerScore;
@@ -45,6 +44,7 @@ public:
         numLcore_ = tiling_data->numLcore;
         blockDim_ = tiling_data->blockDim;
         taskNumPerLoop_ = tiling_data->taskNumPerLoop;
+        vfThreads_ = tiling_data->vfThreads;
         ubTotalSize_ = tiling_data->ubTotalSize;
     }
 
@@ -62,11 +62,11 @@ public:
         exposureGM_.SetGlobalBuffer((__gm__ float *)exposure, exposureSize * 12);
         vColorsOutGM_.SetGlobalBuffer((__gm__ float *)vColorsOut, bcnSize * 3);
         cntGM_.SetGlobalBuffer((__gm__ int32_t *)cnt, batchSize_ * cameraNum_);
-        if (useGrid_) {
+        if constexpr (USE_GRID) {
             gridIndexGM_.SetGlobalBuffer((__gm__ int32_t *)gridIndex, bcnSize * 3);
             gridWeightGM_.SetGlobalBuffer((__gm__ float *)gridWeight, bcnSize * 3);
         }
-        if (calcExpGrad_) {
+        if constexpr (CALC_EXP_GRAD) {
             vExposureGM_.SetGlobalBuffer((__gm__ float *)vExposure, exposureSize * 12);
         }
 
@@ -76,11 +76,11 @@ public:
         this->pipe_->InitBuffer(vColorsOutQue_, 2, sizePerLoop * 3);
         this->pipe_->InitBuffer(expBuf_, exposureSize * FLOAT_SIZE * 12);
         this->pipe_->InitBuffer(cntBuf_, batchSize_ * cameraNum_ * FLOAT_SIZE);
-        if (useGrid_) {
+        if constexpr (USE_GRID) {
             this->pipe_->InitBuffer(gridIndexQue_, 2, sizePerLoop * 3);
             this->pipe_->InitBuffer(gridWeightQue_, 2, sizePerLoop * 3);
         }
-        if (calcExpGrad_) {
+        if constexpr (CALC_EXP_GRAD) {
             this->pipe_->InitBuffer(vExpBuf_, exposureSize * FLOAT_SIZE * 12);
             vExpTensor_ = vExpBuf_.Get<float>();
         }
@@ -103,6 +103,9 @@ public:
                     CopyOut(batchIdx, cameraIdx, taskLoopIdx);
                 }
             }
+        }
+        if constexpr (CALC_EXP_GRAD) {
+            CopyOutVExposure();
         }
     }
 
@@ -137,6 +140,10 @@ private:
         DataCopyPad(cntTensor_, cntGM_, copyCntParams, padCntParams);
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        if constexpr (CALC_EXP_GRAD) {
+            // reset once per kernel: vExposure accumulates in UB across all tiles
+            Duplicate(vExpTensor_, 0.0f, exposureSize * 12);
+        }
     }
 
     __aicore__ inline bool ComputingTaskNum(int32_t taskLoopIdx)
@@ -190,7 +197,7 @@ private:
         vColorsInQue_.EnQue(vColorsInTensor);
 
         // copy in index and weight for useGrid
-        if (useGrid_) {
+        if constexpr (USE_GRID) {
             LocalTensor<int32_t> indexTensor = gridIndexQue_.AllocTensor<int32_t>();
             LocalTensor<float> weightTensor = gridWeightQue_.AllocTensor<float>();
             const uint32_t channelDim = 3;
@@ -220,14 +227,11 @@ private:
         LocalTensor<float> vColorsInTensor = vColorsInQue_.DeQue<float>();
         LocalTensor<float> vColorsOutTensor = vColorsOutQue_.AllocTensor<float>();
         uint32_t expSize = gridWidth_ * gridHeight_ * gridDepth_;
-        if (calcExpGrad_) {
-            Duplicate(vExpTensor_, 0.0f, expSize * 12); // reset to zeros
-        }
-        if (useGrid_) {
+        if constexpr (USE_GRID) {
             LocalTensor<int32_t> indexTensor = gridIndexQue_.DeQue<int32_t>();
             LocalTensor<float> weightTensor = gridWeightQue_.DeQue<float>();
-            asc_vf_call<CalcGradUseGrid<THREAD_NUM>>(
-                dim3{THREAD_NUM, 1, 1},
+            asc_vf_call<CalcGradUseGrid<THREAD_NUM, CALC_EXP_GRAD>>(
+                dim3{vfThreads_, 1, 1},
                 (__ubuf__ float *)colorsTensor.GetPhyAddr(),
                 (__ubuf__ float *)vColorsInTensor.GetPhyAddr(),
                 (__ubuf__ float *)vColorsOutTensor.GetPhyAddr(),
@@ -239,20 +243,20 @@ private:
                 taskNumPerCurLoop_,
                 static_cast<int32_t>(gridHeight_),
                 static_cast<int32_t>(gridDepth_),
-                clamp_, calcExpGrad_
+                clamp_
             );
             gridIndexQue_.FreeTensor(indexTensor);
             gridWeightQue_.FreeTensor(weightTensor);
         } else {
-            asc_vf_call<CalcGradGlobal<THREAD_NUM>>(
-                dim3{THREAD_NUM, 1, 1},
+            asc_vf_call<CalcGradGlobal<THREAD_NUM, CALC_EXP_GRAD>>(
+                dim3{vfThreads_, 1, 1},
                 (__ubuf__ float *)colorsTensor.GetPhyAddr(),
                 (__ubuf__ float *)vColorsInTensor.GetPhyAddr(),
                 (__ubuf__ float *)vColorsOutTensor.GetPhyAddr(),
                 (__ubuf__ float *)vExpTensor_.GetPhyAddr(),
                 (__ubuf__ float *)expTensor_.GetPhyAddr(),
                 isTailBlock_ ? validTaskNum_ : taskNumPerCurLoop_,
-                taskNumPerCurLoop_, clamp_, calcExpGrad_
+                taskNumPerCurLoop_, clamp_
             );
         }
         colorsQue_.FreeTensor(colorsTensor);
@@ -284,19 +288,20 @@ private:
             }
         }
         vColorsOutQue_.FreeTensor(vColorsOutTensor);
+    }
 
-        // need reduce from UB to GM
-        if (calcExpGrad_) {
-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            SetAtomicAdd<float>();
-            uint32_t expSize = gridWidth_ * gridHeight_ * gridDepth_;
-            DataCopyExtParams copyParams{1, expSize * FLOAT_SIZE * 12, 0, 0, 0};
-            DataCopyPad(vExposureGM_, vExpTensor_, copyParams);
-            SetAtomicNone();
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        }
+    // single whole-grid atomic writeback after all tiles have accumulated in UB
+    __aicore__ inline void CopyOutVExposure()
+    {
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        SetAtomicAdd<float>();
+        uint32_t exposureSize = gridWidth_ * gridHeight_ * gridDepth_;
+        DataCopyExtParams copyParams{1, exposureSize * FLOAT_SIZE * 12, 0, 0, 0};
+        DataCopyPad(vExposureGM_, vExpTensor_, copyParams);
+        SetAtomicNone();
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
     }
 
 private:
@@ -318,9 +323,9 @@ private:
 
     uint32_t batchSize_, gaussNum_, cameraNum_;
     uint32_t gridWidth_, gridHeight_, gridDepth_;
-    bool useGrid_, calcExpGrad_, clamp_, isTailBlock_;
+    bool clamp_, isTailBlock_;
     uint32_t totalTaskNum_, tailNum_, taskNumPerScore_, taskNumPerLcore_, cnt_, validTaskNum_;
-    uint32_t numScore_, numLcore_, blockDim_, ubTotalSize_;
+    uint32_t numScore_, numLcore_, blockDim_, ubTotalSize_, vfThreads_;
     uint64_t blockIndex_;
     uint32_t taskNumPerLoop_, taskNumPerCurLoop_, taskNumPerCore_, taskStartIndex_, taskLoop_;
 };
@@ -331,8 +336,26 @@ extern "C" __global__ __aicore__ void color_exposure_bwd(GM_ADDR colors, GM_ADDR
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     TPipe pipe;
     GET_TILING_DATA(tiling_data, tiling);
+    // key 1 = grid, key 2 = global; +2 when calcExpGrad (keys 3/4).
+    // USE_GRID / CALC_EXP_GRAD are compile-time per key so the unused VF
+    // function and the vExposure accumulation path are never instantiated.
     if (TILING_KEY_IS(1)) {
-        ColorExposureBwd op;
+        ColorExposureBwd<true, false> op;
+        op.Init(colors, vColorsIn, exposure, cnt, gridIndex, gridWeight, vColorsOut, vExposure,
+            &tiling_data, &pipe);
+        op.Process();
+    } else if (TILING_KEY_IS(2)) {
+        ColorExposureBwd<false, false> op;
+        op.Init(colors, vColorsIn, exposure, cnt, gridIndex, gridWeight, vColorsOut, vExposure,
+            &tiling_data, &pipe);
+        op.Process();
+    } else if (TILING_KEY_IS(3)) {
+        ColorExposureBwd<true, true> op;
+        op.Init(colors, vColorsIn, exposure, cnt, gridIndex, gridWeight, vColorsOut, vExposure,
+            &tiling_data, &pipe);
+        op.Process();
+    } else if (TILING_KEY_IS(4)) {
+        ColorExposureBwd<false, true> op;
         op.Init(colors, vColorsIn, exposure, cnt, gridIndex, gridWeight, vColorsOut, vExposure,
             &tiling_data, &pipe);
         op.Process();

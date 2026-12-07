@@ -11,22 +11,28 @@
 #define CALC_COLOR_EXP_GRAD_VF_H_H
 #include "kernel_operator.h"
 #include "simt_api/math_functions.h"
+#include "simt_api/device_functions.h"
 #include "simt_api/device_sync_functions.h"
 #include "simt_api/device_warp_functions.h"
 #include "simt_api/device_atomic_functions.h"
 
-template<int Threads>
+constexpr int CE_NUM_EXP = 12;
+constexpr int CE_NUM_INDEX = 8;
+
+template<int Threads, bool CalcExpGrad>
 __simt_vf__ __aicore__ __launch_bounds__(Threads)
     inline void CalcGradUseGrid(
         __ubuf__ float *colors, __ubuf__ float *vColorsIn,
         __ubuf__ float *vColorsOut, __ubuf__ float *vExposure,
         __ubuf__ float *gridExposure, __ubuf__ float *weight,
         __ubuf__ int32_t *index, uint32_t validTaskNum, uint32_t taskNum,
-        int32_t gh, int32_t gd, bool clamp, bool calcExpGrad
+        int32_t gh, int32_t gd, bool clamp
     )
 {
     const int tid = static_cast<int>(AscendC::Simt::GetThreadIdx());
     const int stride = static_cast<int>(AscendC::Simt::GetThreadNum());
+    float w[CE_NUM_INDEX] = { 0.0f };
+    int id[CE_NUM_INDEX] = { 0 };
     for (int i = tid; i < validTaskNum; i+=stride) {
         // calculate weight
         float wx_r = weight[i];
@@ -35,39 +41,35 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads)
         float wy_l = 1.0f - wy_r;
         float wz_r = weight[i + 2 * taskNum];
         float wz_l = 1.0f - wz_r;
-        float w[] = {
-            wx_l * wy_l * wz_l,
-            wx_l * wy_l * wz_r,
-            wx_l * wy_r * wz_l,
-            wx_l * wy_r * wz_r,
-            wx_r * wy_l * wz_l,
-            wx_r * wy_l * wz_r,
-            wx_r * wy_r * wz_l,
-            wx_r * wy_r * wz_r,
-        };
+        w[0] = wx_l * wy_l * wz_l;
+        w[1] = wx_l * wy_l * wz_r;
+        w[2] = wx_l * wy_r * wz_l;
+        w[3] = wx_l * wy_r * wz_r;
+        w[4] = wx_r * wy_l * wz_l;
+        w[5] = wx_r * wy_l * wz_r;
+        w[6] = wx_r * wy_r * wz_l;
+        w[7] = wx_r * wy_r * wz_r;
 
         // calculate id
         int idx = index[i];
         int idy = index[i + taskNum];
         int idz = index[i + 2 * taskNum];
-        int id[] = {
-            (idx * gh + idy) * gd + idz,
-            (idx * gh + idy) * gd + idz + 1,
-            (idx * gh + idy + 1) * gd + idz,
-            (idx * gh + idy + 1) * gd + idz + 1,
-            ((idx + 1) * gh + idy) * gd + idz,
-            ((idx + 1) * gh + idy) * gd + idz + 1,
-            ((idx + 1) * gh + idy + 1) * gd + idz,
-            ((idx + 1) * gh + idy + 1) * gd + idz + 1,
-        };
+        id[0] = (idx * gh + idy) * gd + idz;
+        id[1] = id[0] + 1;
+        id[2] = id[0] + gd;
+        id[3] = id[2] + 1;
+        id[4] = id[0] + gh * gd;
+        id[5] = id[4] + 1;
+        id[6] = id[4] + gd;
+        id[7] = id[6] + 1;
 
         // interpolate
-        const int numExp = 12;
-        const int numIndex = 8;
-        float exposure[numExp] = { 0.0f };
-        for (int j = 0; j < numExp; j++) {
-            for (int k = 0; k < numIndex; k++) {
-                exposure[j] += w[k] * gridExposure[id[k] * numExp + j];
+        float exposure[CE_NUM_EXP] = { 0.0f };
+        for (int k = 0; k < CE_NUM_INDEX; k++) {
+            const int rowBase = id[k] * CE_NUM_EXP;
+            const float wk = w[k];
+            for (int j = 0; j < CE_NUM_EXP; j++) {
+                exposure[j] += wk * gridExposure[rowBase + j];
             }
         }
 
@@ -93,7 +95,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads)
         vColorsOut[i + taskNum] = exposure[1] * vr + exposure[5] * vg + exposure[9] * vb;
         vColorsOut[i + 2 * taskNum] = exposure[2] * vr + exposure[6] * vg + exposure[10] * vb;
 
-        if (calcExpGrad) {
+        if constexpr (CalcExpGrad) {
             // v_exposure = {out_dot(colors, v_colors_in), v_colors_in}
             exposure[0] = cr * vr;
             exposure[1] = cg * vr;
@@ -109,22 +111,24 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads)
             exposure[11] = vb;
 
             // calculate grid exposure grad
-            for (int j = 0; j < numIndex; j++) {
-                for (int k = 0; k < numExp; k++) {
-                    asc_atomic_add(vExposure + id[j] * numExp + k, w[j] * exposure[k]);
+            for (int k = 0; k < CE_NUM_INDEX; k++) {
+                const int rowBase = id[k] * CE_NUM_EXP;
+                const float wk = w[k];
+                for (int j = 0; j < CE_NUM_EXP; j++) {
+                    asc_atomic_add(vExposure + rowBase + j, wk * exposure[j]);
                 }
             }
         }
     }
 }
 
-template<int Threads>
+template<int Threads, bool CalcExpGrad>
 __simt_vf__ __aicore__ __launch_bounds__(Threads)
     inline void CalcGradGlobal(
         __ubuf__ float *colors, __ubuf__ float *vColorsIn,
         __ubuf__ float *vColorsOut, __ubuf__ float *vExposure,
         __ubuf__ float *exposure, uint32_t validTaskNum,
-        uint32_t taskNum, bool clamp, bool calcExpGrad
+        uint32_t taskNum, bool clamp
     )
 {
     const int tid = static_cast<int>(AscendC::Simt::GetThreadIdx());
@@ -152,7 +156,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads)
         vColorsOut[i + taskNum] = exposure[1] * vr + exposure[5] * vg + exposure[9] * vb;
         vColorsOut[i + 2 * taskNum] = exposure[2] * vr + exposure[6] * vg + exposure[10] * vb;
 
-        if (calcExpGrad) {
+        if constexpr (CalcExpGrad) {
             // v_exposure = {out_dot(colors, v_colors_in), v_colors_in}
             asc_atomic_add(vExposure, cr * vr);
             asc_atomic_add(vExposure + 1, cg * vr);

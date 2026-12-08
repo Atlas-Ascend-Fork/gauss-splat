@@ -188,7 +188,7 @@ class RasterizerCBS(Rasterizer):
             # `camera_sh[:, :k, 0:1]`); the SH degree follows the colors.
             assert_check(gs.view_features.shape[0] >= k,
                          f"Invalid shape for view_features: {tuple(gs.view_features.shape)}; expected [K>={k},3,N]")
-            vi_coeffs = gs.view_features[:k, 0:1, :].unsqueeze(0)   # [B, k, 1, N]
+            vi_coeffs = gs.view_features[:k, 0:1, :].contiguous().unsqueeze(0)   # [B, k, 1, N]
             vi = spherical_harmonics(sh_degree, rays_d.reshape(B, 3, num_gs), vi_coeffs)
             vi = vi.expand(B, C, num_gs).contiguous()                # [B, C, N]
         sigma = (gs.sigma if gs.sigma is not None

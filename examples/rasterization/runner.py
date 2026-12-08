@@ -26,7 +26,6 @@ from datasets.colmap import Dataset, Parser
 from rasterization.utils import SSIM, set_random_seed, create_splats_with_optimizers
 from gsplat.utils import save_ply
 from rasterization.config import Config
-from gsplat.strategy import DefaultStrategy
 from gauss_splat import fused_ssim
 from gauss_splat import Rasterizer as _GSRasterizer
 from gauss_splat import GaussianData
@@ -43,17 +42,6 @@ def is_arch35() -> bool:
         return bool(getattr(gsplat_c, "use_arch35", False))
     except Exception:
         return False
-
-
-def _to_CN2(t):
-    """Convert means2d gradient / radii to [C, N, 2] format."""
-    while t.ndim > 3 and t.shape[0] == 1:
-        t = t.squeeze(0)
-    if t.ndim == 3 and t.shape[1] in (2, 3) and t.shape[1] < t.shape[2]:
-        t = t.permute(0, 2, 1).contiguous()
-    elif t.ndim == 2:
-        t = t.unsqueeze(0)
-    return t
 
 
 def _masked_l1(pred, gt, mask):
@@ -134,19 +122,8 @@ class Runner:
         self.local_rank = local_rank
         self.world_size = world_size
         self.device = f"npu:{local_rank}"
-
-        # mask 监督依赖渲染 alpha 输出，仅 A5 / clip_lastids 后端支持。
-        if cfg.use_mask and not is_arch35():
-            raise RuntimeError(
-                "--use-mask requires the A5 (arch35) clip_lastids render backend")
-        if cfg.use_mask and cfg.batch_size != 1:
-            # 逐图 mask 缺失时不会写入 "mask" key，默认 collate 在 batch>1 时
-            # 会因 key 不一致报错；当前限制为 batch_size=1。
-            raise RuntimeError("--use-mask currently requires --batch-size 1")
-
-        # Densify Strategy
-        self.strategy_name = "adc" if is_arch35() else "default"
         self.strategy = None
+        self.strategy_state = None
 
         # Where to dump results.
         os.makedirs(cfg.result_dir, exist_ok=True)
@@ -172,7 +149,7 @@ class Runner:
             normalize=cfg.normalize_world_space,
             test_every=cfg.test_every,
             mask_dir=cfg.mask_dir if cfg.use_mask else None,
-            mask_ext=cfg.mask_ext,
+            mask_ext=cfg.mask_ext if cfg.use_mask else "png",
         )
         self.trainset = Dataset(
             self.parser,
@@ -224,40 +201,16 @@ class Runner:
             raise ValueError(f"Unknown LPIPS network: {cfg.lpips_net}")
             
         # Densification strategy state (only used when cfg.densify=True).
-        self.strategy_state = None
         if cfg.densify:
-            if self.strategy_name == "adc":
-                self.strategy = cfg.strategy
-                if hasattr(self.strategy, "set_channel_first"):
-                    self.strategy.set_channel_first(cfg.is_channel_first)
-                if cfg.max_n_gaussian > 0:
-                    self.strategy.cap_max = cfg.max_n_gaussian
-                self.strategy.check_sanity(self.splats, self.optimizers)
-                self.strategy_state = self.strategy.initialize_state(
-                    scene_scale=self.scene_scale
-                )
-            else:
-                self.strategy = DefaultStrategy(
-                    prune_opa=cfg.prune_opa,
-                    grow_grad2d=cfg.grow_grad2d,
-                    refine_start_iter=cfg.refine_start_iter,
-                    refine_stop_iter=cfg.refine_stop_iter,
-                    refine_every=cfg.refine_every,
-                    reset_every=cfg.reset_every,
-                    verbose=(world_rank == 0),
-                )
+            self.strategy = cfg.strategy
+            if hasattr(self.strategy, "set_channel_first"):
                 self.strategy.set_channel_first(cfg.is_channel_first)
-                if cfg.max_n_gaussian > 0:
-                    self.strategy.cap_max = cfg.max_n_gaussian
-                self.strategy.check_sanity(self.splats, self.optimizers)
-                self.strategy_state = self.strategy.initialize_state(
-                    scene_scale=self.scene_scale
-                )
-        else:
-            self.strategy_state = None
-            self.strategy = None
+            self.strategy.check_sanity(self.splats, self.optimizers)
+            self.strategy_state = self.strategy.initialize_state(
+                scene_scale=self.scene_scale
+            )
 
-        strategy_name = self.strategy_name if cfg.densify else "off"
+        strategy_name = self.strategy.__class__.__name__ if cfg.densify else "off"
         max_n_gaussian = self.strategy.cap_max if cfg.densify else "off"
         print(
             f"[GS]init rank={world_rank} world_size={world_size} "
@@ -269,7 +222,7 @@ class Runner:
         if cfg.densify:
             print(
                 f"[DENSIFY][config] rank={world_rank} world_size={world_size} "
-                f"strategy={self.strategy_name} "
+                f"strategy={strategy_name} "
                 f"refine=[{self.strategy.refine_start_iter}-"
                 f"{self.strategy.refine_stop_iter}]/{self.strategy.refine_every} "
                 f"reset_every={self.strategy.reset_every} "
@@ -454,23 +407,6 @@ class Runner:
                     loss
                     + cfg.scale_reg * torch.abs(torch.exp(self.splats["scales"])).mean()
                 )
-            if cfg.use_weight_loss and cfg.render_backend == "cbs":
-                if step < 8500:
-                    camera_depth[image_ids.item()] = depths.detach()
-                    depth_used = depths
-                else:
-                    depth_used = camera_depth.get(image_ids.item(), depths)
-                weight = info["weight"]
-                weight_inv = weight
-                norm_weight = weight_inv / weight_inv.mean().detach()
-                depth_inv = depth_used
-                depth2 = (depth_inv * depth_inv * depth_inv)
-                norm_depth = (depth2 / depth2.mean()).detach()
-                supervise_mask = norm_depth < 0.5
-                weight_loss = F.l1_loss(norm_depth[supervise_mask] * 0, norm_weight[supervise_mask]) if step > 6500 else torch.tensor(0.0, device=device)
-                weight_ratio = 0.1 * loss.detach()
-                k_scale_weight = (weight_ratio / weight_loss.detach()).detach()
-                loss = loss + (weight_loss * k_scale_weight if weight_loss > weight_ratio else weight_loss)
 
             loss.backward()
 
@@ -479,7 +415,7 @@ class Runner:
                 dstats = self.strategy.step_post_backward(
                     self.splats, self.optimizers, self.strategy_state, step, info,
                 )
-            elif cfg.densify and self.strategy_name == "adc":
+            elif cfg.densify:
                 means2d_grad = info["means2d"].grad.permute(0, 1, 3, 2)[0, 0]  # [N,2]
                 strategy_info = dict(info)
                 strategy_info["means2d"] = SimpleNamespace(grad=means2d_grad)
@@ -492,24 +428,11 @@ class Runner:
                     step,
                     strategy_info,
                 )
-            elif cfg.densify and info["means2d"] is not None and info["means2d"].grad is not None:
-                with torch.no_grad():
-                    g = _to_CN2(info["means2d"].grad)
-                    radii_cn2 = _to_CN2(info["radii"])
-                    proxy_m2d = torch.empty_like(g, requires_grad=False)
-                    proxy_m2d.grad = g
-                    proxy_info = dict(info)
-                    proxy_info["means2d"] = proxy_m2d
-                    proxy_info["radii"] = radii_cn2
-                    dstats = self.strategy.step_post_backward(
-                        self.splats, self.optimizers,
-                        self.strategy_state, step, proxy_info,
-                    )
 
             if cfg.densify and dstats is not None and dstats["refined"]:
                 pbar.write(
                     f"[DENSIFY] rank={world_rank} step={step} "
-                    f"strategy={self.strategy_name} "
+                    f"strategy={self.strategy.__class__.__name__} "
                     f"before={dstats['before']} removed={dstats['removed']} "
                     f"added={dstats['added']} net={dstats['net']} after={dstats['after']} "
                     f"cap(dup={dstats['dup']} split={dstats['split']} "

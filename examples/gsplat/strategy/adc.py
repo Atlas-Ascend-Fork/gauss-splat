@@ -4,7 +4,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple, Union
+from typing import Any, Dict, Tuple
 
 import torch
 from typing_extensions import Literal
@@ -20,22 +20,80 @@ class ADCStrategy(Strategy):
       1. visibility-aware gradient accumulation (accumulate only for visible GSs,
          average by visibility count)
       2. 3D-scale-aware clone/split (small -> clone, large -> split)
-      3. screen-space pruning (track max screen-space radius, prune too-large GSs)
-      4. hard cap on number of GSs (cap_max, default 6,000,000)
-      5. periodic opacity reset (also resets the optimizer state for opacities)
-
-    This differs from the per-pixel-error "Revising Densification" variant; it is the
-    careful original-ADC that recovers most of the gap on the existing NPU kernels.
+      3. screen-space pruning (track max screen-space radius, prune too-large GSs;
+         `screen_prune` is ungated, screen-space SPLIT stays off by default)
+      4. 3D-scale pruning of oversized GSs after the first opacity reset
+      5. hard cap on number of GSs (cap_max, default 6,000,000)
+      6. periodic opacity reset (also resets the optimizer state for opacities)
 
     Point (1) fixes the dominant NPU-specific bug: the rasterizer returns
     means2d/radii/grad COMPACTED (visible GSs packed in front, in original-index
     ascending order). Treating `where(radii>0)` as the gaussian id silently
     misattributes gradients. The A5 rasterizer supplies the original IDs; the
-    packed `proj_filter` is used as a fallback. Points (2)-(5) are robustness/regularization on
-    top, of which point (4) is load-bearing for outdoor/unbounded scenes: without a
-    hard cap, fixing (1) alone lets the gaussian count overshoot the kernel's safe
-    memory ceiling (~3.7M) and crash/degrade quality on large scenes, even though it
-    is strictly the best option for naturally-bounded indoor scenes.
+    packed `proj_filter` is used as a fallback. Points (2)-(6) are
+    robustness/regularization on top, of which point (5) is load-bearing for
+    outdoor/unbounded scenes: without a hard cap, fixing (1) alone lets the
+    gaussian count overshoot the kernel's safe memory ceiling (~3.7M) and
+    crash/degrade quality on large scenes, even though it is strictly the best
+    option for naturally-bounded indoor scenes.
+
+    Args:
+        prune_opa (float): GSs with opacity below this value will be pruned. Default is 0.005.
+        grow_grad2d (float): GSs with image plane gradient above this value will be
+          split/duplicated. Default is 0.0002.
+        grow_scale3d (float): GSs with 3d scale (normalized by scene_scale) below this
+          value will be duplicated. Above will be split. Default is 0.01.
+        grow_scale2d (float): GSs with 2d scale (normalized by image resolution) above
+          this value will be split. Default is 0.05.
+        prune_scale3d (float): GSs with 3d scale (normalized by scene_scale) above this
+          value will be pruned after the first opacity reset. Default is 0.1.
+        prune_scale2d (float): GSs with 2d scale (normalized by image resolution) above
+          this value will be pruned. Default is 0.15.
+        refine_scale2d_stop_iter (int): Stop refining GSs based on 2d scale after this
+          iteration. Default is 0. Set to a positive value to enable this feature.
+        refine_start_iter (int): Start refining GSs after this iteration. Default is 500.
+        refine_stop_iter (int): Stop refining GSs after this iteration. Default is 20_000.
+        reset_every (int): Reset opacities every this steps. Default is 3000.
+        refine_every (int): Refine GSs every this steps. Default is 100.
+        pause_refine_after_reset (int): Pause refining GSs until this number of steps after
+          reset, Default is 0 (no pause at all) and one might want to set this number to the
+          number of images in training set.
+        cap_max (int): Hard cap on the number of GSs (0 = off); the excess is removed
+          by lowest opacity. Default is 6_000_000.
+        screen_prune (bool): Prune GSs whose tracked max screen-space radius exceeds
+          `prune_scale2d`, ungated by `refine_scale2d_stop_iter` (screen-space SPLIT
+          stays gated/off to avoid overgrowth). On NPU this also avoids degenerate
+          gaussians that trigger kernel ERR99999 on outdoor scenes. Default is True.
+        reset_opacity (bool): Toggle the periodic opacity reset. Default is True.
+        reset_value (float): The "reset" is an UPPER CAP that prevents opacity from
+          saturating (anti-saturation), NOT the gsplat force-low-to-0.005 reset
+          (gsplat's value=0.01 clamps opacities DOWN to ~0.01 -> blackout -> NPU
+          can't recover). This is the max allowed opacity. Default is 0.5.
+        absgrad (bool): Use absolute gradients for GS splitting, following AbsGS
+          (arXiv:2404.10484); requires calling :func:`rasterization` with
+          `absgrad=True` and a higher `grow_grad2d`, e.g., 0.0008. Default is False.
+        revised_opacity (bool): Whether to use the revised opacity heuristic from
+          arXiv:2404.06109 (experimental) when splitting. Default is False.
+        verbose (bool): Whether to print verbose information. Default is False.
+        key_for_gradient (str): Which variable uses for densification strategy.
+          3DGS uses "means2d" gradient and 2DGS uses a similar gradient which stores
+          in variable "gradient_2dgs". Default is "means2d".
+
+    Examples:
+
+        >>> from gsplat import ADCStrategy, rasterization
+        >>> params: Dict[str, torch.nn.Parameter] | torch.nn.ParameterDict = ...
+        >>> optimizers: Dict[str, torch.optim.Optimizer] = ...
+        >>> strategy = ADCStrategy()
+        >>> strategy.check_sanity(params, optimizers)
+        >>> strategy_state = strategy.initialize_state()
+        >>> for step in range(1000):
+        ...     render_image, render_alpha, info = rasterization(...)
+        ...     strategy.step_pre_backward(params, optimizers, strategy_state, step, info)
+        ...     loss = ...
+        ...     loss.backward()
+        ...     strategy.step_post_backward(params, optimizers, strategy_state, step, info)
+
     """
 
     prune_opa: float = 0.005
@@ -51,9 +109,14 @@ class ADCStrategy(Strategy):
     reset_every: int = 3000
     refine_every: int = 100
     pause_refine_after_reset: int = 0
-    # (4) hard cap
+    # (5) hard cap
     cap_max: int = 6_000_000
-    # (5) opacity reset toggle. NOTE the recipe's "reset" is an UPPER CAP that prevents
+    # (3) screen-space pruning: track per-GS max screen radius and prune artifacts
+    # (big-on-screen GSs). Decoupled from screen-space SPLIT (which stays off by
+    # default) to avoid overgrowth. On NPU this also avoids degenerate gaussians
+    # that trigger kernel ERR99999 on outdoor scenes.
+    screen_prune: bool = True
+    # (6) opacity reset toggle. NOTE the recipe's "reset" is an UPPER CAP that prevents
     # opacity from saturating (anti-saturation), NOT the gsplat force-low-to-0.005 reset.
     # gsplat's value=0.01 clamps opacities DOWN to ~0.01 -> blackout -> NPU can't recover.
     # Here reset_value is the max allowed opacity (high -> gentle anti-saturation cap).
@@ -62,7 +125,7 @@ class ADCStrategy(Strategy):
     absgrad: bool = False
     revised_opacity: bool = False
     verbose: bool = False
-    key_for_gradient: Literal["means2d"] = "means2d"
+    key_for_gradient: Literal["means2d", "gradient_2dgs"] = "means2d"
 
     _is_channel_first: bool = False
 
@@ -104,7 +167,7 @@ class ADCStrategy(Strategy):
         if refined:
             n_dupli, n_split = self._grow_gs(params, optimizers, state, step, info)
             n_prune = self._prune_gs(params, optimizers, state, step, info)
-            # (4) hard cap: grow freely, then if N>cap_max remove the lowest-opacity excess
+            # (5) hard cap: grow freely, then if N>cap_max remove the lowest-opacity excess
             n_cur = self._get_n(params["means"])
             if self.cap_max > 0 and n_cur > self.cap_max:
                 n_capped = n_cur - self.cap_max
@@ -115,13 +178,13 @@ class ADCStrategy(Strategy):
                 remove(params=params, optimizers=optimizers, state=state, mask=cap_mask, is_channel_first=self._is_channel_first)
             if self.verbose:
                 print(f"Step {step}: +{n_dupli} dup +{n_split} split -{n_prune} prune "
-                      f"-> {self._get_n(params['means'])} GSs")
+                      f"-{n_capped} capped -> {self._get_n(params['means'])} GSs")
             state["grad2d"].zero_()
             state["count"].zero_()
             state["radii"].zero_()
             torch.npu.empty_cache()
 
-        # (5) periodic opacity reset (reset_opa also zeros the opacity optimizer state)
+        # (6) periodic opacity reset (reset_opa also zeros the opacity optimizer state)
         if self.reset_opacity and self.reset_every > 0 and step % self.reset_every == 0 and step > 0:
             # cap opacities at reset_value (prevents saturation; NOT a force-low reset)
             reset_opa(params=params, optimizers=optimizers, state=state,
@@ -144,6 +207,11 @@ class ADCStrategy(Strategy):
         if self._is_channel_first and t.dim() == 3 and t.shape[1] == 3:
             return t.shape[-1]
         return t.shape[0]
+
+    def _scale_max(self, scales):
+        """Per-Gaussian max 3D scale along the value axis."""
+        dim = 0 if self._is_channel_first else -1
+        return torch.exp(scales).max(dim=dim).values
 
     def _update_state(self, params, state, info, packed: bool = False):
         if "view_infos" in info:
@@ -192,7 +260,8 @@ class ADCStrategy(Strategy):
         # ascending order). Using where(radii>0) as gaussian-ids is WRONG — those are
         # compacted positions, not original ids -> grads get attributed to the wrong GSs.
         # Map compacted gradients back to original IDs. A2/A3 may only provide
-        # proj_filter, a little-endian bitfield over the original Gaussian count.
+        # proj_filter, a little-endian bitfield (uint8) or a bool mask over the
+        # original Gaussian count.
         gaussian_ids = info.get("gaussian_ids")
         pf = info.get("proj_filter", None)
         if gaussian_ids is not None and not packed:
@@ -204,7 +273,10 @@ class ADCStrategy(Strategy):
         elif pf is not None and not packed:
             import numpy as np
             n_gs = int(info.get("n_gaussians", state["grad2d"].numel()))
-            bits = np.unpackbits(pf.reshape(-1).cpu().numpy(), bitorder="little")[:n_gs].astype(bool)
+            if pf.dtype == torch.uint8:
+                bits = np.unpackbits(pf.reshape(-1).cpu().numpy(), bitorder="little")[:n_gs].astype(bool)
+            else:
+                bits = pf.reshape(-1).cpu().numpy()[:n_gs] != 0
             vis = torch.from_numpy(bits).to(grads.device)
             gs_ids = vis.nonzero(as_tuple=True)[0]                      # true original ids
             sel = (info["radii"] > 0.0).all(dim=-1)                     # True in [0:nvis] (compacted)
@@ -236,7 +308,6 @@ class ADCStrategy(Strategy):
             include_self=True,
         )
 
-
     @torch.no_grad()
     def _grow_gs(self, params, optimizers, state, step, info) -> Tuple[int, int]:
         count = state["count"]
@@ -245,8 +316,7 @@ class ADCStrategy(Strategy):
 
         is_grad_high = grads > self.grow_grad2d
         # (2) 3D-scale-aware clone vs split
-        _scale_dim = 0 if self._is_channel_first else -1
-        is_small = (torch.exp(params["scales"]).max(dim=_scale_dim).values
+        is_small = (self._scale_max(params["scales"])
                     <= self.grow_scale3d * state["scene_scale"])
         is_dupli = is_grad_high & is_small
         is_large = ~is_small
@@ -269,12 +339,28 @@ class ADCStrategy(Strategy):
         return n_dupli, n_split
 
     @torch.no_grad()
-    def _prune_gs(self, params, optimizers, state, step, info) -> int:
+    def _prune_mask(self, params, state, step) -> torch.Tensor:
+        """Boolean mask of GSs selected for pruning (before any budgeting)."""
         # (4) remove lowest-opacity GSs
         is_prune = torch.sigmoid(params["opacities"].flatten()) < self.prune_opa
-        # (3) screen-space pruning, off by default (refine_scale2d_stop_iter == 0).
-        if step < self.refine_scale2d_stop_iter:
+        # (3) screen-space pruning (decoupled from screen-split, ungated): prune
+        # artifacts / degenerate big-on-screen GSs.
+        if self.screen_prune and state.get("radii") is not None:
             is_prune = is_prune | (state["radii"] > self.prune_scale2d)
+        # (4) prune oversized GSs, but only after the first opacity reset
+        if step > self.reset_every:
+            is_too_big = (
+                self._scale_max(params["scales"])
+                > self.prune_scale3d * state["scene_scale"]
+            )
+            if step < self.refine_scale2d_stop_iter:
+                is_too_big |= state["radii"] > self.prune_scale2d
+            is_prune = is_prune | is_too_big
+        return is_prune
+
+    @torch.no_grad()
+    def _prune_gs(self, params, optimizers, state, step, info) -> int:
+        is_prune = self._prune_mask(params, state, step)
         n_prune = int(is_prune.sum().item())
         if n_prune > 0:
             remove(params=params, optimizers=optimizers, state=state, mask=is_prune, is_channel_first=self._is_channel_first)

@@ -157,7 +157,7 @@ def load_strategy(name):
 @unittest.skipIf(torch is None, "CPU PyTorch is required")
 class MultiCameraAutogradTest(unittest.TestCase):
     def test_view_gradients_and_gaussian_attribution(self):
-        for name in ("adc", "default"):
+        for name in ("adc",):
             for explicit_ids in (True, False):
                 with self.subTest(strategy=name, explicit_ids=explicit_ids):
                     self.check_gradients(name, explicit_ids)

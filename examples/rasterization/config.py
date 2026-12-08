@@ -80,17 +80,18 @@ class Config:
     # Enable GS densification
     densify: bool = False
     # External DFX knob for the GS count cap when densification is enabled.
-    # Internally this overrides Strategy.cap_max; <=0 keeps the strategy default
-    # (ADCStrategy 6,000,000 / DefaultStrategy 3,000,000).
+    # Internally this overrides Strategy.cap_max; <=0 keeps the strategy default.
     max_n_gaussian: int = 0
+    cap_max: Annotated[int, Suppress] = 6_000_000
 
-    # Parameters only for DefaultStrategy
+    # Parameters for prune and grow
     prune_opa: float = 0.005
     grow_grad2d: float = 0.0002
     refine_start_iter: int = 500
-    refine_stop_iter: int = 15000
+    refine_stop_iter: int = 20_000
     refine_every: int = 100
     reset_every: int = 3000
+    reset_value: float = 0.5
 
     # Strategy for GS densification(only used when densify=True)
     strategy: ADCStrategy = field(default_factory=ADCStrategy)
@@ -107,14 +108,6 @@ class Config:
     depth_loss: bool = False
     # Weight for depth loss
     depth_lambda: float = 1e-2
-
-    # --- CBS extensions (backend not adapted; hidden from CLI) ---
-    # Enable weight loss (CBS Vi weight supervision)
-    use_weight_loss: Annotated[bool, Suppress] = True
-
-    # Depth correction: w(d) = max(0, 1-d/sigma) * vi
-    if_depth_correct: Annotated[bool, Suppress] = True
-
 
     # Dump information to tensorboard every this steps
     tb_every: int = 100
@@ -133,6 +126,73 @@ class Config:
     # Perf profiling steps: >0 = forward+backward, <0 = forward-only, 0 = eval only
     perf_steps: int = 0
 
+    # mask 监督依赖渲染 alpha 输出，仅 A5 / clip_lastids 后端支持, 默认设置成False
+    use_mask: Annotated[bool, Suppress] = False
+
+
+    def __post_init__(self):
+        # External DFX override wins over the `cap_max` field.
+        if self.max_n_gaussian > 0:
+            self.cap_max = self.max_n_gaussian
+        self._apply_densify_to_strategy()
+        self.check_sanity()
+
+    def adjust_steps(self, factor: float):
+        self.eval_steps = [int(i * factor) for i in self.eval_steps]
+        self.save_steps = [int(i * factor) for i in self.save_steps]
+        self.ply_steps = [int(i * factor) for i in self.ply_steps]
+        self.max_steps = int(self.max_steps * factor)
+        self.sh_degree_interval = int(self.sh_degree_interval * factor)
+        if self.densify:
+            self.refine_start_iter = int(self.refine_start_iter * factor)
+            self.refine_stop_iter = int(self.refine_stop_iter * factor)
+            self.refine_every = int(self.refine_every * factor)
+            self.reset_every = int(self.reset_every * factor)
+            self._apply_densify_to_strategy()
+
+    def check_sanity(self):
+        pass
+
+    def _apply_densify_to_strategy(self):
+        """Propagate the top-level densification knobs into cfg.strategy."""
+        self.strategy.refine_start_iter = self.refine_start_iter
+        self.strategy.refine_stop_iter = self.refine_stop_iter
+        self.strategy.refine_every = self.refine_every
+        self.strategy.reset_every = self.reset_every
+        self.strategy.cap_max = self.cap_max
+        self.strategy.reset_value = self.reset_value
+        self.strategy.prune_opa = self.prune_opa
+        self.strategy.grow_grad2d = self.grow_grad2d
+
+
+@dataclass
+class Arch22Config(Config):
+    """Config for A2/A3 (arch22 kernels, non-Ascend950 builds).
+
+    A2/A3 validated densification recipe (legacy DefaultStrategy defaults):
+    stop refining earlier, lower GS cap, harsher anti-saturation reset cap.
+    """
+
+    refine_stop_iter: int = 15_000
+    reset_value: float = 0.1
+    cap_max: Annotated[int, Suppress] = 3_000_000
+
+
+    def check_sanity(self):
+        if self.use_mask:
+            raise RuntimeError(
+                "--use-mask requires the A5 (arch35) clip_lastids render backend")
+
+
+@dataclass
+class Arch35Config(Config):
+    """Config for A5 (Ascend950PR/DT, arch35 kernels).
+
+    A5 validated densification recipe (ADC defaults, as introduced with the
+    ASCEND950 adaptation); identical to the base defaults, declared for an
+    explicit per-arch recipe.
+    """
+
     # --- mask 监督 ---
     # 开启物体级 mask 监督：仅在前景计算颜色/SSIM，并对 alpha 加监督。
     use_mask: bool = False
@@ -146,13 +206,9 @@ class Config:
     # eval 固定灰度背景值（use_random_bg 开启时生效）。
     random_bg_eval_value: float = 0.5
 
-    def adjust_steps(self, factor: float):
-        self.eval_steps = [int(i * factor) for i in self.eval_steps]
-        self.save_steps = [int(i * factor) for i in self.save_steps]
-        self.ply_steps = [int(i * factor) for i in self.ply_steps]
-        self.max_steps = int(self.max_steps * factor)
-        self.sh_degree_interval = int(self.sh_degree_interval * factor)
-        self.refine_start_iter = int(self.refine_start_iter * factor)
-        self.refine_stop_iter = int(self.refine_stop_iter * factor)
-        self.refine_every = int(self.refine_every * factor)
-        self.reset_every = int(self.reset_every * factor)
+
+    def check_sanity(self):
+        if self.use_mask and self.batch_size != 1:
+            # 逐图 mask 缺失时不会写入 "mask" key，默认 collate 在 batch>1 时
+            # 会因 key 不一致报错；当前限制为 batch_size=1。
+            raise RuntimeError("--use-mask currently requires --batch-size 1")

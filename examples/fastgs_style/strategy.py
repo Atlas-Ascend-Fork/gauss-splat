@@ -63,11 +63,8 @@ class FastGSADCStrategy(ADCStrategy):
 
     @torch.no_grad()
     def _prune_gs(self, params, optimizers, state, step, info) -> int:
-        # (4) remove lowest-opacity GSs
-        is_prune = torch.sigmoid(params["opacities"].flatten()) < self.prune_opa
-        # (3) screen-space pruning, off by default (refine_scale2d_stop_iter == 0).
-        if step < self.refine_scale2d_stop_iter:
-            is_prune = is_prune | (state["radii"] > self.prune_scale2d)
+        # base prune criteria (opacity / screen-space / oversized), shared with ADCStrategy
+        is_prune = self._prune_mask(params, state, step)
 
         # FastGS budgeted prune: when the VCD signal is available, prune only
         # fastgs_prune_budget of the candidates per step, weighted toward

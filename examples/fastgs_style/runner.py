@@ -20,7 +20,7 @@ import tqdm
 import yaml
 
 from gsplat.utils import save_ply
-from rasterization.runner import Runner, is_arch35, _to_CN2
+from rasterization.runner import Runner, is_arch35
 from rasterization.utils import SSIM
 from fastgs_style.dataset import MultiScaleDataset
 from gauss_splat import fused_ssim
@@ -65,8 +65,7 @@ class FastGSRunner(Runner):
         # FastGS post-phase setup: when sparse-opt or periodic VCP is on,
         # clamp the densify window to the post-phase start
         self._fastgs_post_start = None
-        _adc_ready = (cfg.densify and self.strategy is not None
-                      and self.strategy_name == "adc")
+        _adc_ready = (cfg.densify and self.strategy is not None)
         if _adc_ready and (cfg.fastgs_sparse_opt or cfg.fastgs_vcp_every > 0):
             _ps = (int(cfg.fastgs_post_start)) if cfg.fastgs_post_start > 0 else int(0.5 * max_steps)
             self.strategy.refine_stop_iter = min(self.strategy.refine_stop_iter, _ps)
@@ -203,8 +202,7 @@ class FastGSRunner(Runner):
             #   vcd_imp_n[i] min-max normalized mean error at Gaussian i
             #                -> weights the budgeted prune in _prune_gs
             _vcd_post = cfg.fastgs_vcp_every > 0
-            _adc_vcd_ready = (cfg.densify and self.strategy is not None
-                              and self.strategy_name == "adc")
+            _adc_vcd_ready = (cfg.densify and self.strategy is not None)
             _vcd_window = (self.strategy.refine_start_iter <= step
                            and (step < self.strategy.refine_stop_iter or _vcd_post))
             if cfg.fastgs_vcd and _adc_vcd_ready and _vcd_window:
@@ -328,23 +326,6 @@ class FastGSRunner(Runner):
                     loss
                     + cfg.scale_reg * torch.abs(torch.exp(self.splats["scales"])).mean()
                 )
-            if cfg.use_weight_loss and cfg.render_backend == "cbs":
-                if step < 8500:
-                    camera_depth[image_ids.item()] = depths.detach()
-                    depth_used = depths
-                else:
-                    depth_used = camera_depth.get(image_ids.item(), depths)
-                weight = info["weight"]
-                weight_inv = weight
-                norm_weight = weight_inv / weight_inv.mean().detach()
-                depth_inv = depth_used
-                depth2 = (depth_inv * depth_inv * depth_inv)
-                norm_depth = (depth2 / depth2.mean()).detach()
-                supervise_mask = norm_depth < 0.5
-                weight_loss = F.l1_loss(norm_depth[supervise_mask] * 0, norm_weight[supervise_mask]) if step > 6500 else torch.tensor(0.0, device=device)
-                weight_ratio = 0.1 * loss.detach()
-                k_scale_weight = (weight_ratio / weight_loss.detach()).detach()
-                loss = loss + (weight_loss * k_scale_weight if weight_loss > weight_ratio else weight_loss)
 
             loss.backward()
 
@@ -353,7 +334,7 @@ class FastGSRunner(Runner):
                 dstats = self.strategy.step_post_backward(
                     self.splats, self.optimizers, self.strategy_state, step, info,
                 )
-            elif cfg.densify and self.strategy_name == "adc":
+            elif cfg.densify:
                 means2d_grad = info["means2d"].grad.permute(0, 1, 3, 2)[0, 0]  # [N,2]
                 strategy_info = dict(info)
                 strategy_info["means2d"] = SimpleNamespace(grad=means2d_grad)
@@ -366,24 +347,11 @@ class FastGSRunner(Runner):
                     step,
                     strategy_info,
                 )
-            elif cfg.densify and info["means2d"] is not None and info["means2d"].grad is not None:
-                with torch.no_grad():
-                    g = _to_CN2(info["means2d"].grad)
-                    radii_cn2 = _to_CN2(info["radii"])
-                    proxy_m2d = torch.empty_like(g, requires_grad=False)
-                    proxy_m2d.grad = g
-                    proxy_info = dict(info)
-                    proxy_info["means2d"] = proxy_m2d
-                    proxy_info["radii"] = radii_cn2
-                    dstats = self.strategy.step_post_backward(
-                        self.splats, self.optimizers,
-                        self.strategy_state, step, proxy_info,
-                    )
 
             if cfg.densify and dstats is not None and dstats["refined"]:
                 pbar.write(
                     f"[DENSIFY] rank={world_rank} step={step} "
-                    f"strategy={self.strategy_name} "
+                    f"strategy={self.strategy.__class__.__name__} "
                     f"before={dstats['before']} removed={dstats['removed']} "
                     f"added={dstats['added']} net={dstats['net']} after={dstats['after']} "
                     f"cap(dup={dstats['dup']} split={dstats['split']} "

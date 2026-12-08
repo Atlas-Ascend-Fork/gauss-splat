@@ -12,8 +12,8 @@ import torch
 import torch_npu
 
 from gsplat.distributed import cli
-from rasterization.config import Config
-from rasterization.runner import Runner
+from rasterization.config import Arch22Config, Arch35Config, Config
+from rasterization.runner import Runner, is_arch35
 
 
 def _use_fastgs() -> bool:
@@ -179,18 +179,15 @@ def main(local_rank: int, world_rank, world_size: int, cfg: Config):
     # ===== [Profiling 修改] 结束 =====
 
 
-def _entry():
+def select_config_cls() -> type[Config]:
     use_fastgs = _use_fastgs()
     if "--fastgs" in sys.argv:
         sys.argv.remove("--fastgs")  # switch flag is not a tyro arg
     if use_fastgs:
+        # Lazy import: keeps the fastgs_style package off the plain path.
         from fastgs_style.config import FastGSConfig
-        cfg = tyro.cli(FastGSConfig)
-    else:
-        cfg = tyro.cli(Config)
-    cfg.adjust_steps(cfg.steps_scaler)
-
-    cli(main, cfg, verbose=True)
+        return FastGSConfig
+    return Arch35Config if is_arch35() else Arch22Config
 
 
 if __name__ == "__main__":
@@ -217,4 +214,7 @@ if __name__ == "__main__":
     NOTE: E2E timing is always enabled and always printed after train/infer.
     """
 
-    _entry()
+    cfg = tyro.cli(select_config_cls())
+    cfg.adjust_steps(cfg.steps_scaler)
+
+    cli(main, cfg, verbose=True)

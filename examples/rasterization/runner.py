@@ -161,7 +161,7 @@ class Runner:
         self.scene_scale = self.parser.scene_scale * 1.1 * cfg.global_scale
         print("Scene scale:", self.scene_scale)
 
-        self.raserizer = Rasterizer(cfg)
+        self.raserizer = self._build_rasterizer()
 
         # Model
 
@@ -170,7 +170,7 @@ class Runner:
             init_type=cfg.init_type,
             init_num_pts=cfg.init_num_pts,
             init_extent=cfg.init_extent,
-            init_opacity=cfg.init_opa,
+            init_opacity=self._init_opacity(),
             init_scale=cfg.init_scale,
             scene_scale=self.scene_scale,
             sh_degree=cfg.sh_degree,
@@ -180,6 +180,7 @@ class Runner:
             world_rank=world_rank,
             world_size=world_size,
             is_channel_first=cfg.is_channel_first,
+            **self._create_splats_kwargs(),
         )
         self._n_dim = 1 if cfg.is_channel_first else 0
         print("Model initialized. Number of GS:", self.splats["means"].shape[self._n_dim])
@@ -201,14 +202,10 @@ class Runner:
             raise ValueError(f"Unknown LPIPS network: {cfg.lpips_net}")
             
         # Densification strategy state (only used when cfg.densify=True).
+        self.strategy_state = None
+        self.strategy = None
         if cfg.densify:
-            self.strategy = cfg.strategy
-            if hasattr(self.strategy, "set_channel_first"):
-                self.strategy.set_channel_first(cfg.is_channel_first)
-            self.strategy.check_sanity(self.splats, self.optimizers)
-            self.strategy_state = self.strategy.initialize_state(
-                scene_scale=self.scene_scale
-            )
+            self.strategy, self.strategy_state = self._init_strategy()
 
         strategy_name = self.strategy.__class__.__name__ if cfg.densify else "off"
         max_n_gaussian = self.strategy.cap_max if cfg.densify else "off"
@@ -252,6 +249,68 @@ class Runner:
                             f"./profiling/{datetime.date.today().strftime('%m-%d')}/{name}_FFF"
                             ))    # 将采集到的性能数据导出为TensorBoard工具支持的格式
 
+
+    # ------------------------------------------------------------------
+    # Backend hooks. The defaults below are the 3dgs behaviour (the code that
+    # used to live inline in __init__/train); `runner_cbs.RunnerCBS` overrides
+    # them for the cube-based-splatting backend.
+    # ------------------------------------------------------------------
+    def _build_rasterizer(self):
+        return Rasterizer(self.cfg)
+
+    def _init_opacity(self) -> float:
+        return self.cfg.init_opa
+
+    def _create_splats_kwargs(self) -> dict:
+        return {}
+
+    def _tile_size(self) -> int:
+        return self.cfg.tile_size
+
+    def _config_data(self, sh_degree: int, render_mode: str, bg_color=None) -> ConfigData:
+        return ConfigData(
+            sh_degree=sh_degree,
+            tile_size=self._tile_size(),
+            channel_first=self.cfg.is_channel_first,
+            render_mode=render_mode,
+            bg_color=bg_color
+        )
+
+    def _init_strategy(self):
+        """Return (strategy, strategy_state) when densify is enabled."""
+        cfg = self.cfg
+        strategy = cfg.strategy
+        if hasattr(strategy, "set_channel_first"):
+            strategy.set_channel_first(cfg.is_channel_first)
+        if cfg.max_n_gaussian > 0:
+            strategy.cap_max = cfg.max_n_gaussian
+        strategy.check_sanity(self.splats, self.optimizers)
+        strategy_state = strategy.initialize_state(
+            scene_scale=self.scene_scale
+        )
+        return strategy, strategy_state
+
+    def _strategy_info(self, info):
+        """Backend-specific `info` for strategy.step_post_backward; None keeps the
+        default adc / generic handling below."""
+        return None
+
+    def _extra_loss(self, loss, depths, info, step, image_ids, camera_depth):
+        """Backend-specific extra losses; must return the updated loss.
+
+        The 3dgs pipeline has none. The CBS Vi weight supervision lives in
+        `runner_cbs.RunnerCBS._extra_loss`; its gradient reaches the Gaussians
+        only when `cube_based_splatting(use_weight_loss=True)` adds `v_weight`
+        to the per-pixel weight gradient in the backward kernel.
+        """
+        return loss
+
+    def _optimizer_step(self, schedulers):
+        for optimizer in self.optimizers.values():
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+        for scheduler in schedulers:
+            scheduler.step()
 
     def train(self):
         cfg = self.cfg
@@ -325,13 +384,7 @@ class Runner:
                 w2c=torch.linalg.inv(camtoworlds),
                 ks=Ks
             )
-            config = ConfigData(
-                sh_degree=sh_degree_to_use,
-                tile_size=self.cfg.tile_size,
-                channel_first=self.cfg.is_channel_first,
-                render_mode=render_mode,
-                bg_color=bg_color,
-            )
+            config = self._config_data(sh_degree_to_use, render_mode, bg_color)
             renders, render_depth, render_alphas, info =\
                 self.raserizer.ascend_rasterize_splats(self.splats, camera, config)
             if renders.shape[-1] == 4:
@@ -407,11 +460,17 @@ class Runner:
                     loss
                     + cfg.scale_reg * torch.abs(torch.exp(self.splats["scales"])).mean()
                 )
+            loss = self._extra_loss(loss, depths, info, step, image_ids, camera_depth)
 
             loss.backward()
 
             dstats = None
-            if cfg.densify and "view_infos" in info:
+            backend_info = self._strategy_info(info) if cfg.densify else None
+            if cfg.densify and backend_info is not None:
+                dstats = self.strategy.step_post_backward(
+                    self.splats, self.optimizers, self.strategy_state, step, backend_info,
+                )
+            elif cfg.densify and "view_infos" in info:
                 dstats = self.strategy.step_post_backward(
                     self.splats, self.optimizers, self.strategy_state, step, info,
                 )
@@ -511,11 +570,7 @@ class Runner:
                          is_channel_first=cfg.is_channel_first)
 
             # optimize
-            for optimizer in self.optimizers.values():
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-            for scheduler in schedulers:
-                scheduler.step()
+            self._optimizer_step(schedulers)
 
             # eval the full set
             if step in [i - 1 for i in cfg.eval_steps]:
@@ -575,13 +630,7 @@ class Runner:
                 w2c=torch.linalg.inv(camtoworlds),
                 ks=Ks
             )
-            config = ConfigData(
-                sh_degree=cfg.sh_degree,
-                tile_size=self.cfg.tile_size,
-                channel_first=self.cfg.is_channel_first,
-                render_mode=render_mode,
-                bg_color=bg_color,
-            )
+            config = self._config_data(cfg.sh_degree, render_mode, bg_color)
             colors, depths, alphas, info = self.raserizer.ascend_rasterize_splats(
                 self.splats, camera, config
             )
@@ -695,12 +744,7 @@ class Runner:
                 w2c=torch.linalg.inv(camtoworlds),
                 ks=Ks
             )
-            config = ConfigData(
-                sh_degree=cfg.sh_degree,
-                tile_size=self.cfg.tile_size,
-                channel_first=self.cfg.is_channel_first,
-                render_mode=render_mode
-            )
+            config = self._config_data(cfg.sh_degree, render_mode)
             with torch.no_grad():
                 renders, render_depth, render_alphas, info =\
                     self.raserizer.ascend_rasterize_splats(self.splats, camera, config)
@@ -737,12 +781,7 @@ class Runner:
                 w2c=torch.linalg.inv(camtoworlds),
                 ks=Ks
             )
-            config = ConfigData(
-                sh_degree=cfg.sh_degree,
-                tile_size=self.cfg.tile_size,
-                channel_first=self.cfg.is_channel_first,
-                render_mode=render_mode
-            )
+            config = self._config_data(cfg.sh_degree, render_mode)
             renders, render_depth, render_alphas, info =\
                 self.raserizer.ascend_rasterize_splats(self.splats, camera, config)
             if renders.shape[-1] == 4:

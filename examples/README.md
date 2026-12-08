@@ -68,6 +68,28 @@ python train.py --data_dir data/360_v2/garden --result_dir results/garden --dens
 python train.py --data_dir data/360_v2/garden --result_dir results/garden --is-channel-first
 ```
 
+### CBS（cube-based splatting）后端
+
+`--render-backend cbs` 切换到 CBS 渲染后端（**仅 A5**，非 A5 的 whl 启动时直接报错）。CBS 固定使用 `tile_size=16`、初始不透明度 1.0，渲染链为 SH（含视角相关 Vi）→ projection/culling → `cube_based_splatting`；训练流程（数据、loss、优化器、ckpt、评估）与 3dgs 共用，差异集中在 `rasterization/runner_cbs.py`。
+
+```bash
+python train.py --render-backend cbs --data_dir data/360_v2/garden --result_dir results/garden_cbs
+
+# 可选：开启视角相关 Vi（新增 splats 参数 features_sh / sigma）、Vi weight loss、深度修正
+python train.py --render-backend cbs --lc-wsr-enable --use-weight-loss --if-depth-correct \
+    --data_dir data/360_v2/garden --result_dir results/garden_cbs
+
+# 批量：bash train_all.sh cbs
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--render-backend` | `3dgs` | `3dgs`（A2/A3/A5）或 `cbs`（A5） |
+| `--lc-wsr-enable` | 关 | 创建 Vi 球谐系数 `features_sh`（`[N,25,3]`，DC 初值 0.1）与 `sigma`（单独 Adam），渲染时 Vi 随当步 SH 阶数计算 |
+| `--use-weight-loss` | 关 | Vi weight 监督：9000 步起缓存各图深度，10000 步起计入损失 |
+| `--if-depth-correct` | 关 | `vi_culling = vi * max(0, 1 - depth/sigma)` |
+| `--learnable_background` | 关 | 可学习背景权重 `weight_background` |
+
 ### 参数布局开关
 
 训练脚本默认使用 **N-first** 布局（`is_channel_first=False`）：`means/quats/scales` 为 `[N,D]`，`sh` 为 `[N,K,3]`。如需 channel-first（`[D,N]`、`[K,3,N]`），追加 `--is-channel-first`。
@@ -118,7 +140,7 @@ python train.py --data_dir /path/to/newplant9 --data_factor 1 \
 - `[DENSIFY]`：每个 rank 在每个 densify refine 步骤打印一次，`added=dup+split`（split 为净增 1），`removed=prune+capped`，`net=after-before`。
 - `cap(...)`：本步 clone 复制数、split 数、常规裁剪数（不透明度/屏幕半径/尺度）和被硬上限裁掉的点数。
 
-`train_all.sh` 用于按脚本中的场景列表批量训练。`rasterization/config.py` 定义训练配置，`rasterization/runner.py` 驱动训练与评估。
+`train_all.sh` 用于按脚本中的场景列表批量训练（`bash train_all.sh [3dgs|cbs]`）。`rasterization/config.py` 定义训练配置，`rasterization/runner.py` 驱动 3dgs 训练与评估，`rasterization/runner_cbs.py` 以同一流程驱动 CBS 后端。
 
 ## 引用
 

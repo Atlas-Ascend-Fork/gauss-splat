@@ -35,6 +35,12 @@ class GaussianData(NamedTuple):
     opacities: Tensor                    # 高斯球透明度
     features_dc: Optional[Tensor]        # 高斯球球谐DC系数
     features_sh: Optional[Tensor]        # 高斯球球谐SH高阶系数
+    # CBS (cube-based splatting) extras, ignored by the 3dgs pipeline. Layout follows
+    # the other fields: N-first [N,K,3] / [N] when channel_first=False, channel-first
+    # [K,3,N] otherwise; sigma and weight_background are [1] scalars.
+    view_features: Optional[Tensor] = None      # CBS 视角相关 Vi 的球谐系数（cbs splats["features_sh"]，仅通道 0 参与计算）
+    sigma: Optional[Tensor] = None              # CBS 深度修正 σ（lc_wsr），None 时取 1.0
+    weight_background: Optional[Tensor] = None  # CBS 可学习背景权重，None 时取 0.1
 
 
 class CameraData(NamedTuple):
@@ -59,6 +65,10 @@ class ConfigData(NamedTuple):
     grad_abs_enable: bool = False        # 是否计算绝对值梯度
     bbox_mult: float = 1.0               # FastGS紧凑盒乘数：内核级tile覆盖盒收缩（1.0=原行为），误用仅优雅降质
     camera_grad_enable: bool = False     # 是否计算相机位姿（内外参）梯度
+    # CBS backend switches; the 3dgs pipeline ignores them.
+    render_backend: str = "3dgs"             # 渲染后端："3dgs" / "cbs"（cbs 由 RasterizerCBS 处理）
+    if_depth_correct: bool = False           # cbs：vi_culling = vi * max(0, 1 - depth/sigma)
+    use_weight_loss: bool = False            # cbs：渲染时输出 weight 供 weight loss 使用
 
 
 class ConfigExtra(NamedTuple):
@@ -149,16 +159,19 @@ class Rasterizer:
     def _gs_to_channel_first(gs: GaussianData) -> GaussianData:
         """Convert GaussianData from N-first to the internal channel-first layout.
 
-        N-first:       means/quats/scales [N,D], sh [N,K,3]
-        channel-first: means/quats/scales [D,N], sh [K,3,N]
+        N-first:       means/quats/scales [N,D], sh [N,K,3], view_features [N,K,3]
+        channel-first: means/quats/scales [D,N], sh [K,3,N], view_features [K,3,N]
         opacities are layout independent ([N] in both modes).
         """
         features_dc = gs.features_dc
         features_sh = gs.features_sh
+        view_features = gs.view_features
         if features_dc is not None and features_dc.dim() == 3:
             features_dc = features_dc.permute(1, 2, 0).contiguous()
         if features_sh is not None and features_sh.dim() == 3:
             features_sh = features_sh.permute(1, 2, 0).contiguous()
+        if view_features is not None and view_features.dim() == 3:
+            view_features = view_features.permute(1, 2, 0).contiguous()
         return GaussianData(
             means=gs.means.transpose(0, 1).contiguous(),
             quats=gs.quats.transpose(0, 1).contiguous(),
@@ -166,6 +179,9 @@ class Rasterizer:
             opacities=gs.opacities,
             features_dc=features_dc,
             features_sh=features_sh,
+            view_features=view_features,
+            sigma=gs.sigma,
+            weight_background=gs.weight_background,
         )
 
     def tile2image(self, rendered_image, height, width):

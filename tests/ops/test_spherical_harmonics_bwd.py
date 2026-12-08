@@ -338,6 +338,25 @@ class TestSphericalHarmonicsForward(TestCase):
         for cpu_results, npu_results in self.test_results:
             self.assertRtolEqual(cpu_results.output1.numpy(), npu_results.output1.cpu().numpy())
             self.assertRtolEqual(cpu_results.output2.numpy(), npu_results.output2.cpu().numpy())
+
+    def test_spherical_harmonics_bwd_single_channel(self):
+        # 1-channel coefficients (CBS Vi): v_coeffs keeps the channel count and the
+        # result matches channel 0 of a 3-channel run whose other channels are zero.
+        torch.manual_seed(0)
+        dirs = torch.randn(1, 3, 64)
+        dirs = dirs / dirs.norm(dim=1, keepdim=True)
+        for degree in range(4):
+            k = (degree + 1) ** 2
+            coeffs1 = torch.randn(1, k, 1, 64)
+            v_colors1 = torch.randn(1, 1, 64)
+            coeffs3 = torch.cat([coeffs1, torch.zeros(1, k, 2, 64)], dim=2)
+            v_colors3 = torch.cat([v_colors1, torch.zeros(1, 2, 64)], dim=1)
+            v_dirs1, v_coeffs1 = spherical_harmonics_bwd(dirs.npu(), coeffs1.npu(), v_colors1.npu(), degree)
+            v_dirs3, v_coeffs3 = spherical_harmonics_bwd(dirs.npu(), coeffs3.npu(), v_colors3.npu(), degree)
+            self.assertEqual(tuple(v_coeffs1.shape), (1, k, 1, 64))
+            self.assertEqual(tuple(v_dirs1.shape), (1, 3, 64))
+            self.assertRtolEqual(v_coeffs1.cpu().numpy(), v_coeffs3[:, :, 0:1].cpu().numpy())
+            self.assertRtolEqual(v_dirs1.cpu().numpy(), v_dirs3.cpu().numpy())
  
 if __name__ == "__main__":
     run_tests()

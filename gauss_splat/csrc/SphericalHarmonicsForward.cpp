@@ -31,10 +31,13 @@ at::Tensor spherical_harmonics_forward(at::Tensor& dirs, at::Tensor& coeffs, int
     TORCH_CHECK(dirs.dim() == 3, "dirs's dim should be 3.");
     TORCH_CHECK(coeffs.dim() == 4, "coeffs's dim should be 4.");
 
-    // Pure channel-first op: dirs [B,3,N], coeffs [B,K,3,N].
+    // Pure channel-first op: dirs [B,3,N], coeffs [B,K,C,N]. The channel count C is
+    // generic in the aclnn kernel (3 for RGB colors, 1 for the CBS view-importance
+    // coefficients); the output has the same channel count.
     uint32_t coeffsNum = coeffs.sizes()[1];
+    int64_t channelNum = coeffs.sizes()[2];
     if ((degrees_to_use + 1) * (degrees_to_use + 1) > coeffsNum) {
-        AT_ERROR("Coeffs doesn't provide enough spherical harmonics bases functions to compute spherical harmonics.");
+        AT_ERROR("Coeffs doesn\'t provide enough spherical harmonics bases functions to compute spherical harmonics.");
     }
 
     auto batchSize = dirs.sizes()[0];
@@ -42,10 +45,10 @@ at::Tensor spherical_harmonics_forward(at::Tensor& dirs, at::Tensor& coeffs, int
 
     TORCH_CHECK(dirs.sizes()[1] == SH_TAIL_DIM,
         "The second dimension of Dirs Tensor Must be 3.");
-    TORCH_CHECK(coeffs.sizes()[2] == SH_TAIL_DIM,
-        "The third dimension of Coeffs Tensor Must be 3.");
+    TORCH_CHECK(channelNum >= 1,
+        "The third dimension of Coeffs Tensor Must be >= 1.");
 
-    at::Tensor output = at::zeros({batchSize, SH_TAIL_DIM, gaussianNum},
+    at::Tensor output = at::zeros({batchSize, channelNum, gaussianNum},
                                   dirs.options().dtype(at::kFloat));
     EXEC_NPU_CMD(aclnnSphericalHarmonicsForward, dirs, coeffs, degrees_to_use, output);
 

@@ -1,6 +1,7 @@
 import torch
 from typing import NamedTuple
 from gauss_splat import gsplat_c as _C
+from .get_batch_render_schedule import get_batch_render_schedule_cpp
 
 
 # Features
@@ -77,6 +78,22 @@ class RastCtx:
             dL_dvi = None,
             dL_dsigma = None
         )
+
+        # cube_based_splatting (CBS backend) workspaces, allocated lazily by
+        # cbs_outputs_for(); the projection/filter buffers above are shared
+        # with the 3dgs pipeline.
+        self.cbs_outputs = dict(
+            lb_sched = None,
+            lb_sched_bwd = None,
+            gather_result = None,
+            tiles_per_gauss = None,
+            gather_valid_gauss = None,
+            tiles_per_gauss_cumsum = None,
+            tile_gs_num = None,
+            tile_gs_start_pos = None,
+            d_gs = None
+        )
+        self._cbs_key = None
 
     def prealloc_optional_output(self, B, C, N, device, output_config: OutputConfig):
         if getattr(_C, "sf_render_method", "clip_gsids") == "clip_lastids":
@@ -218,3 +235,29 @@ class RastCtx:
 
     def outputs_for_filter(self):
         return list(self.filter_outputs.values())
+
+    def cbs_outputs_for(self, B, C, N, num_tile, block_dim, device, color_dim=3):
+        """Return the cube_based_splatting workspaces, (re)allocated when the
+        geometry (B, C, N, num_tile, block_dim, color_dim) changes.
+
+        Mirrors the CBS reference rasterizer: `lb_sched`/`lb_sched_bwd` are static
+        uniform schedules (one bin per tile) computed once per geometry; the
+        gather/d_gs buffers are per-call scratch zeroed inside the op. `d_gs` has
+        `6 + color_dim + 1` channels (means2d 2 + conics 3 + alpha 1 + colors + depth).
+        """
+        key = (B, C, N, num_tile, block_dim, color_dim)
+        if self._cbs_key != key:
+            block_dim = int(block_dim)
+            outputs = self.cbs_outputs
+            outputs["gather_result"] = torch.empty((B, C, 6, N), dtype=torch.float32, device=device)
+            outputs["tiles_per_gauss"] = torch.zeros((B, C, N), dtype=torch.float32, device=device)
+            outputs["gather_valid_gauss"] = torch.empty((B, C, block_dim), dtype=torch.int32, device=device)
+            outputs["tiles_per_gauss_cumsum"] = torch.empty((B, C, N), dtype=torch.int32, device=device)
+            outputs["tile_gs_num"] = torch.zeros((B, C, num_tile), dtype=torch.int32, device=device)
+            outputs["tile_gs_start_pos"] = torch.empty((B, C, num_tile), dtype=torch.int32, device=device)
+            outputs["d_gs"] = torch.empty((B, C, 6 + color_dim + 1, N), dtype=torch.float32, device=device)
+            tile_gs_num = torch.ones((B, C, num_tile), dtype=torch.int32, device=device)
+            outputs["lb_sched"] = get_batch_render_schedule_cpp(tile_gs_num, block_dim)
+            outputs["lb_sched_bwd"] = get_batch_render_schedule_cpp(tile_gs_num, block_dim // 2)
+            self._cbs_key = key
+        return self.cbs_outputs

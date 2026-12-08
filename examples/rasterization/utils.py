@@ -17,6 +17,8 @@ from torch.autograd import Variable
 
 from datasets.colmap import Parser
 C0 = 0.28209479177387814
+# CBS view-importance coefficients use a 4th-degree SH basis.
+CBS_CAMERA_SH_DEGREE = 4
 
 
 def knn(x: Tensor, K: int = 4) -> Tensor:
@@ -104,6 +106,8 @@ def create_splats_with_optimizers(
     world_rank: int = 0,
     world_size: int = 1,
     is_channel_first: bool = False,
+    lc_wsr_enable: bool = False,
+    learnable_background: bool = False,
 ) -> Tuple[torch.nn.ParameterDict, Dict[str, torch.optim.Optimizer]]:
     if init_type == "sfm":
         points = torch.from_numpy(parser.points).float()
@@ -157,6 +161,30 @@ def create_splats_with_optimizers(
     colors_param.register_hook(sh_grad_hook)
     params.append(("sh", colors_param, 2.5e-3))
 
+    # CBS options (ignored by the 3dgs pipeline).
+    if learnable_background:
+        weight_background = torch.nn.Parameter(torch.tensor([0.02], dtype=torch.float32))
+        params.append(("weight_background", weight_background, 0.01))
+
+    if lc_wsr_enable:
+        # CBS view-importance (Vi) SH coefficients: 4th-degree basis (25), DC term
+        # 0.1/C0 so the initial Vi equals 0.1; higher orders get their gradient
+        # scaled by 1/20. Always N-first [N, K, 3], whatever the splats layout.
+        sigma = torch.nn.Parameter(torch.tensor([1.0], dtype=torch.float32))
+        params.append(("sigma", sigma, 0.1 * scene_scale))
+        K = (CBS_CAMERA_SH_DEGREE + 1) ** 2
+        features = torch.zeros((N, K, 3)).float()
+        features[:, 0, :] = 0.1 * torch.ones((N, 3), dtype=torch.float) / C0
+        features_param = torch.nn.Parameter(features)
+
+        def features_grad_hook(grad):
+            grad_scaled = grad.clone()
+            grad_scaled[:, 1:, :] /= 20.0
+            return grad_scaled
+
+        features_param.register_hook(features_grad_hook)
+        params.append(("features_sh", features_param, 5e-2))
+
     splats = torch.nn.ParameterDict({n: v for n, v, _ in params}).to(device)
     # Scale learning rate based on batch size, reference:
     # https://www.cs.princeton.edu/~smalladi/blog/2024/01/22/SDEs-ScalingRules/
@@ -180,7 +208,16 @@ def create_splats_with_optimizers(
             betas=(1 - BS * (1 - 0.9), 1 - BS * (1 - 0.999)),
         )
         for name, _, lr in params
+        if name != "sigma"
     }
+    if "sigma" in splats:
+        # CBS trains sigma with a plain Adam optimizer, separate from the fused one.
+        sigma_lr = next(lr for name, _, lr in params if name == "sigma")
+        optimizers["sigma"] = torch.optim.Adam(
+            [{"params": splats["sigma"], "lr": sigma_lr * math.sqrt(BS), "name": "sigma"}],
+            eps=1e-15 / math.sqrt(BS),
+            betas=(1 - BS * (1 - 0.9), 1 - BS * (1 - 0.999)),
+        )
     return splats, optimizers
 
 

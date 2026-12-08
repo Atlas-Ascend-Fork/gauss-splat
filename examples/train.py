@@ -14,6 +14,7 @@ import torch_npu
 from gsplat.distributed import cli
 from rasterization.config import Arch22Config, Arch35Config, Config
 from rasterization.runner import Runner, is_arch35
+from rasterization.runner_cbs import RunnerCBS
 
 
 def _use_fastgs() -> bool:
@@ -80,14 +81,14 @@ def _load_checkpoint_splats(cfg, runner):
 
 
 def main(local_rank: int, world_rank, world_size: int, cfg: Config):
-
     # Select the runner from the config type itself (not the switch), so that
     # mp.spawn children resolve correctly regardless of argv re-evaluation.
     if cfg.__class__.__module__.startswith("fastgs_style"):
         from fastgs_style.runner import FastGSRunner
-        runner = FastGSRunner(local_rank, world_rank, world_size, cfg)
+        runner_cls = FastGSRunner
     else:
-        runner = Runner(local_rank, world_rank, world_size, cfg)
+        runner_cls = RunnerCBS if cfg.render_backend == "cbs" else Runner
+    runner = runner_cls(local_rank, world_rank, world_size, cfg)
     torch_npu.npu.synchronize()
 
     # ===== [Profiling 修改] 开始：端到端耗时采集（对齐 cbs_MetaGaussianSplat） =====
@@ -195,7 +196,7 @@ if __name__ == "__main__":
     Usage:
 
     ```bash
-    # Single NPU training (upstream pipeline)
+    # Single NPU training (3dgs backend, A2/A3/A5)
     python -m train --data_dir data/360_v2/garden --result_dir results/garden
     ```
 
@@ -204,6 +205,10 @@ if __name__ == "__main__":
     # FASTGS=1 is the recommended form for multi-NPU (env survives spawn).
     python -m train --fastgs --data_dir data/360_v2/garden --result_dir results/garden_fastgs
     FASTGS=1 python -m train --data_dir data/360_v2/garden --result_dir results/garden_fastgs
+
+    # CBS (cube-based splatting) backend, A5 only
+    python -m train --render-backend cbs --data_dir data/360_v2/garden --result_dir results/garden_cbs
+    # optional: --lc-wsr-enable --use-weight-loss --if-depth-correct
     ```
 
     ```bash

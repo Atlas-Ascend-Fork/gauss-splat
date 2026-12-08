@@ -4,7 +4,15 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 SCENE_DIR="data/360_v2"
-RESULT_DIR="results/benchmark"
+# Usage: bash train_all.sh [3dgs|cbs]  (cbs = cube-based splatting, A5 only)
+BACKEND="${1:-3dgs}"
+BACKEND_ARGS=""
+if [ "$BACKEND" = "cbs" ]; then
+    BACKEND_ARGS="--render-backend cbs"
+    RESULT_DIR="results/benchmark_cbs"
+else
+    RESULT_DIR="results/benchmark"
+fi
 SCENE_LIST="garden bicycle stump bonsai counter kitchen room" # treehill flowers
 RENDER_TRAJ_PATH="ellipse"
 
@@ -17,7 +25,7 @@ do
     # train without eval
     ASCEND_RT_VISIBLE_DEVICES=0 python train.py --eval_steps -1 --data_factor $DATA_FACTOR \
         --data_dir data/360_v2/$SCENE/ \
-        --result_dir $RESULT_DIR/$SCENE/
+        --result_dir $RESULT_DIR/$SCENE/ $BACKEND_ARGS
 
     # run eval and render
     for CKPT in $RESULT_DIR/$SCENE/ckpts/*;
@@ -25,7 +33,7 @@ do
         ASCEND_RT_VISIBLE_DEVICES=0 python train.py --data_factor $DATA_FACTOR \
             --data_dir data/360_v2/$SCENE/ \
             --result_dir $RESULT_DIR/$SCENE/ \
-            --ckpt $CKPT
+            --ckpt $CKPT $BACKEND_ARGS
     done
 done
 

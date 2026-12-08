@@ -21,8 +21,6 @@ static const int64_t COEFFS_DIM = 4;
 static const int64_t VCOLORS_DIM = 3;
 static const int64_t DIRS_ELEMENT = 3;
 static const int64_t VCOLORS_IDX = 1;
-static const int64_t COEFFS_ELEMENT = 3;
-static const int64_t VCOLORS_ELEMENT = 3;
 static const int64_t B_IDX = 0;
 
 } // namespace
@@ -37,18 +35,21 @@ std::tuple<at::Tensor, at::Tensor> spherical_harmonics_bwd(at::Tensor &dirs, at:
     TORCH_CHECK(coeffs.dim() == COEFFS_DIM, "coeffs's dim should be 4.");
     TORCH_CHECK(v_colors.dim() == VCOLORS_DIM, "v_colors's dim should be 3.");
 
-    // Pure channel-first op: dirs [B,3,N], coeffs [B,K,3,N], v_colors [B,3,N].
+    // Pure channel-first op: dirs [B,3,N], coeffs [B,K,C,N], v_colors [B,C,N].
+    // The channel count C is generic in the aclnn kernel (3 for RGB colors,
+    // 1 for the CBS view-importance coefficients).
     int64_t batchSize = coeffs.sizes()[B_IDX];
     int64_t coeffsNum = coeffs.sizes()[1];
+    int64_t channelNum = coeffs.sizes()[2];
     int64_t gaussianNum = coeffs.sizes()[3];
 
     TORCH_CHECK(coeffsNum == (degree + 1) * (degree + 1), "invalid degree.");
     TORCH_CHECK(dirs.sizes()[1] == DIRS_ELEMENT, "dirs's second dim should be 3.");
-    TORCH_CHECK(coeffs.sizes()[2] == COEFFS_ELEMENT, "coeffs's third dim should be 3.");
-    TORCH_CHECK(v_colors.sizes()[VCOLORS_IDX] == VCOLORS_ELEMENT, "v_colors's second dim should be 3.");
+    TORCH_CHECK(channelNum >= 1, "coeffs's third dim should be >= 1.");
+    TORCH_CHECK(v_colors.sizes()[VCOLORS_IDX] == channelNum, "v_colors's second dim should equal coeffs's third dim.");
 
     at::Tensor v_dirs = at::zeros({batchSize, DIRS_DIM, gaussianNum}, dirs.options().dtype(at::kFloat)).contiguous();
-    at::Tensor v_coeffs = at::zeros({batchSize, coeffsNum, COEFFS_ELEMENT, gaussianNum},
+    at::Tensor v_coeffs = at::zeros({batchSize, coeffsNum, channelNum, gaussianNum},
                                     dirs.options().dtype(at::kFloat)).contiguous();
 
     EXEC_NPU_CMD(aclnnSphericalHarmonicsBwd, dirs, coeffs, v_colors, degree, v_dirs, v_coeffs);

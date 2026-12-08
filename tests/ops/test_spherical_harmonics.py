@@ -254,5 +254,23 @@ class TestSphericalHarmonicsForward(TestCase):
         out2 = spherical_harmonics(1, dirs.npu(), coeffs.npu()).cpu().numpy()
         self.assertRtolEqual(out1, out2, prec=0.0)
 
+    def test_spherical_harmonics_single_channel(self):
+        # CBS view-importance coefficients carry a single channel: the output must
+        # have one channel and equal both the CPU reference and channel 0 of the
+        # 3-channel evaluation.
+        torch.manual_seed(0)
+        dirs = torch.randn(1, 3, 64)
+        dirs = dirs / dirs.norm(dim=1, keepdim=True)
+        coeffs = torch.randn(1, 16, 3, 64)
+        for degree in range(4):
+            k = (degree + 1) ** 2
+            out3 = spherical_harmonics(degree, dirs.npu(), coeffs[:, :k].npu())
+            out1 = spherical_harmonics(degree, dirs.npu(), coeffs[:, :k, 0:1].contiguous().npu())
+            self.assertEqual(tuple(out1.shape), (1, 1, 64))
+            bases = _eval_sh_bases_fast(k, dirs[0].t())  # [N, k]
+            ref = (bases[:, :, None] * coeffs[0, :k, 0, :].t()[:, :, None]).sum(dim=1)[:, 0]
+            self.assertRtolEqual(ref.numpy(), out1[0, 0].cpu().numpy())
+            self.assertRtolEqual(out1.cpu().numpy(), out3[:, 0:1].cpu().numpy())
+
 if __name__ == "__main__":
     run_tests()

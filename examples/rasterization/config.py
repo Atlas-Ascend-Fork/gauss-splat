@@ -4,12 +4,16 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 from dataclasses import dataclass, field
-from typing import Annotated, List, Optional
+from typing import List, Optional
 from typing_extensions import Literal
 
-from tyro.conf import Suppress
-
 from gsplat.strategy import ADCStrategy
+
+# Per-backend defaults (same names as the CBS reference pipeline).
+TILE_SIZE_3DGS = 32
+TILE_SIZE_CBS = 16
+INIT_OPA_3DGS = 0.1
+INIT_OPA_CBS = 1.0
 
 @dataclass
 class Config:
@@ -37,8 +41,8 @@ class Config:
     # Port for the viewer server
     port: int = 8080
 
-    # tile size: 32 or 64
-    tile_size: int = 32
+    # tile size (3dgs default; the cbs backend always uses TILE_SIZE_CBS)
+    tile_size: int = TILE_SIZE_3DGS
     # Batch size for training. Learning rates are scaled automatically
     batch_size: int = 1
     # A global factor to scale the number of training steps
@@ -65,8 +69,8 @@ class Config:
     sh_degree: int = 3
     # Turn on another SH degree every this steps
     sh_degree_interval: int = 1000
-    # Initial opacity of GS
-    init_opa: float = 0.1
+    # Initial opacity of GS (3dgs default; the cbs backend always uses INIT_OPA_CBS)
+    init_opa: float = INIT_OPA_3DGS
     # Initial scale of GS
     init_scale: float = 1.0
     # Weight for SSIM loss
@@ -109,6 +113,20 @@ class Config:
     # Weight for depth loss
     depth_lambda: float = 1e-2
 
+    # CBS (cube-based splatting) backend options; only effective with --render-backend cbs.
+    # View-importance (Vi) SH coefficients `features_sh` + `sigma` (lc_wsr), and the
+    # Vi weight supervision loss.
+    use_weight_loss: bool = False
+
+    # Depth correction: w(d) = max(0, 1-d/sigma) * vi
+    if_depth_correct: bool = False
+
+    # Learnable view-dependent Vi coefficients (cbs splats["features_sh"] and "sigma")
+    lc_wsr_enable: bool = False
+
+    # Learnable background weight (cbs splats["weight_background"])
+    learnable_background: bool = False
+
     # Dump information to tensorboard every this steps
     tb_every: int = 100
     # Save training images to tensorboard
@@ -121,8 +139,8 @@ class Config:
     # Channel-first layout for GS params: True uses [D,N]/[K,3,N], False uses [N,D]/[N,K,3].
     # Training default is N-first; use --is-channel-first for the channel-first path.
     is_channel_first: bool = False
-    # Render backend
-    render_backend: Literal["3dgs"] = "3dgs"
+    # Render backend: "3dgs" (A2/A3/A5) or "cbs" (cube-based splatting, A5 only)
+    render_backend: Literal["3dgs", "cbs"] = "3dgs"
     # Perf profiling steps: >0 = forward+backward, <0 = forward-only, 0 = eval only
     perf_steps: int = 0
 

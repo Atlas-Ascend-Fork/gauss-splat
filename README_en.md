@@ -255,10 +255,11 @@ Constraints cover Python packages, not CANN/driver versions or wheel provenance,
 
 ### Python Tests
 
-`tests/ops/` contains the Python operator cases (requires NPU) and `tests/host/` contains pure CPU cases. Run them outside the repository to avoid importing the source-tree `gauss_splat` package:
+`tests/ops/` contains the Python operator cases (requires NPU) and `tests/host/` contains pure CPU cases. Start these steps from the repository root. The commands switch out of the repository to avoid importing the source-tree `gauss_splat` package:
 
 ```bash
-REPO=<absolute path to the gauss-splat repository>; cd /tmp
+REPO="$(pwd -P)"
+cd /tmp
 python -m pytest -v "$REPO/tests/ops"
 python -B -m unittest discover -s "$REPO/tests/host" -p 'test_*.py' -v
 ```
@@ -269,8 +270,9 @@ The cases in `tests/ops/` can also be run individually, for example `python "$RE
 
 ### C++ Operator Tests
 
+Run these commands from the repository root.
+
 ```bash
-cd <gauss-splat repository path>
 bash tests/kernels/build_kernel_tests.sh   # Build; binaries go to tests/kernels/build_out/
 bash tests/kernels/run_kernel_tests.sh     # Run and print results
 ```

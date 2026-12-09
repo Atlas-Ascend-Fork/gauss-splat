@@ -261,10 +261,11 @@ constraints 只约束 Python 包，不检查 CANN/驱动版本，也不验证 wh
 
 ### Python 测试
 
-`tests/ops/` 为 Python 算子用例（需 NPU），`tests/host/` 为纯 CPU 用例。请从仓库外执行，避免导入源码目录中的 `gauss_splat`：
+`tests/ops/` 为 Python 算子用例（需 NPU），`tests/host/` 为纯 CPU 用例。在仓库根目录启动以下步骤，脚本会切换到仓库外，避免导入源码目录中的 `gauss_splat`：
 
 ```bash
-REPO=<gauss-splat 仓库绝对路径>; cd /tmp
+REPO="$(pwd -P)"
+cd /tmp
 python -m pytest -v "$REPO/tests/ops"
 python -B -m unittest discover -s "$REPO/tests/host" -p 'test_*.py' -v
 ```
@@ -275,8 +276,9 @@ python -B -m unittest discover -s "$REPO/tests/host" -p 'test_*.py' -v
 
 ### C++ 算子测试
 
+在仓库根目录运行：
+
 ```bash
-cd <gauss-splat 仓库路径>
 bash tests/kernels/build_kernel_tests.sh   # 编译，产物在 tests/kernels/build_out/
 bash tests/kernels/run_kernel_tests.sh     # 运行并打印结果
 ```

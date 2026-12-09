@@ -35,7 +35,7 @@ from torch_npu.testing.testcase import TestCase, run_tests
 from torch import Tensor
 
 from gauss_splat.gsplat_c import fully_fused_projection_bwd
-from gauss_splat.ops.rast_ctx import RastCtx
+from gauss_splat.ops.rast_ctx import RastCtx, OutputConfig
 from gauss_splat import gsplat_c
 
 torch.npu.set_device('npu:0')
@@ -409,7 +409,9 @@ class TestProjection3DGSBackward(TestCase):
         c = viewmats.shape[1]
         rast_ctx = RastCtx()
         rast_ctx.proj_backward_culling = False
-        rast_ctx.prealloc_if_need(b, c, n, means.device)
+        # Raw-op harness must supply all 10 REQUIRED outputs; allocate the
+        # pose-refine camera buffers even though bit4 is off (unused placeholders).
+        rast_ctx.prealloc_if_need(b, c, n, means.device, OutputConfig(camera_grad_enable=True))
         outputs = rast_ctx.outputs_for_proj_backward()
         for output in outputs:
             output.zero_()
@@ -468,7 +470,9 @@ class TestProjection3DGSBackward(TestCase):
 
         rast_ctx = RastCtx()
         rast_ctx.proj_backward_culling = True
-        rast_ctx.prealloc_if_need(b, c, n, means.device)
+        # Raw-op harness must supply all 10 REQUIRED outputs; allocate the
+        # pose-refine camera buffers even though bit4 is off (unused placeholders).
+        rast_ctx.prealloc_if_need(b, c, n, means.device, OutputConfig(camera_grad_enable=True))
         outputs = rast_ctx.outputs_for_proj_backward()
         for output in outputs:
             output.zero_()
@@ -570,13 +574,20 @@ class TestProjectionAutogradEndToEnd(unittest.TestCase):
             width, height, 0.01, 100.)
         expected = tuple(expected_filter[i] for i in (2, 3, 6, 7, 4, 5, 1, 9, 8))
         mn, qn, sn, cn, on = device_leaves
+        # Pure config gate: camera-grad buffers are only allocated when
+        # camera_grad_enable is set, so opt in explicitly instead of relying on
+        # requires_grad auto-detection.
+        rast_ctx = None
+        if refine_camera:
+            rast_ctx = RastCtx()
+            rast_ctx.prealloc_if_need(b, c, n, mn.device, OutputConfig(camera_grad_enable=True))
         # Pure channel-first op: transpose gaussian attributes to [B,D,N].
         actual = projection_three_dims_gaussian_fused(
             mn.permute(0, 2, 1).contiguous(), cn, None,
             qn.permute(0, 2, 1).contiguous(), sn.permute(0, 2, 1).contiguous(),
             on, views_npu, ks_npu,
             torch.ones((b, c, n), device=mn.device), torch.ones((1,), device=mn.device),
-            None, width, height, 0.3, 0.01, 100., compensation, 'pinhole')
+            rast_ctx, width, height, 0.3, 0.01, 100., compensation, 'pinhole')
         # Compact culling buffers only define entries [0, cnt); the operator
         # leaves the tail unspecified, so mask it before comparing/backprop.
         cnt = actual[7]
@@ -641,6 +652,35 @@ class TestProjectionAutogradEndToEnd(unittest.TestCase):
 
     def test_public_autograd_camera_grad_multiple_tiles(self):
         self.check_projection(769, refine_camera=True)
+
+
+class TestProjectionCameraGradGuard(unittest.TestCase):
+    """support_features bit4 must reject a wrongly-sized v_viewmats buffer."""
+
+    def test_bit4_rejects_wrong_sized_camera_buffer(self):
+        if not getattr(gsplat_c, "use_arch35", False):
+            self.skipTest("camera grad is arch35-only")
+        dev = "npu"
+        bc, n = 2, 8
+
+        def z(*shape):
+            return torch.zeros(*shape, device=dev, dtype=torch.float32)
+        means, quats, scales, conics = z(bc, 3, n), z(bc, 4, n), z(bc, 3, n), z(bc, 3, n)
+        viewmats, ks_in = z(bc, 16), z(bc, 9)
+        v_means2d, v_depths, v_conics = z(bc, 2, n), z(bc, n), z(bc, 3, n)
+        v_colors, v_opacities, filt = z(bc, 3, n), z(bc, n), z(1, 2, 1)
+        outs = [z(1) for _ in range(10)]
+        outs[6] = torch.empty(0, device=dev, dtype=torch.float32)  # wrong v_viewmats size
+        outs[7] = z(bc, 9)                                        # correct v_ks size
+        support = (1 << 2) | (1 << 4)                             # culling + camera grad
+        with self.assertRaises(RuntimeError) as ctx:
+            fully_fused_projection_bwd(
+                means, quats, scales, conics, viewmats, ks_in, v_means2d, v_depths, v_conics,
+                v_colors, v_opacities, filt, None, None, None, None, None, None, None, None,
+                64, 64, 1, support, outs)
+        msg = str(ctx.exception)
+        self.assertIn("v_viewmats", msg)
+        self.assertIn("bit4", msg)
 
 
 if __name__ == "__main__":

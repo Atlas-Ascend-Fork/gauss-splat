@@ -11,6 +11,7 @@
 #include "fully_fused_projection_bwd_tiling.h"
 #include "register/op_def_registry.h"
 #include "tiling/tiling_api.h"
+#include "op_common/log/log.h"
 
 namespace {
 
@@ -38,6 +39,9 @@ static const int64_t DIM_1 = 1;
 static const int64_t DIM_2 = 2;
 
 static const uint32_t SF_MAX_ALPHA_GRAD_ABS_OUTPUT = (1 << 3);
+static const uint32_t SF_CAMERA_GRAD = (1 << 4);
+static const int64_t VIEWMATS_COLS = 16;
+static const int64_t KS_COLS = 9;
 }
 
 namespace optiling {
@@ -82,6 +86,33 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     int32_t chunk_stride = std::max(1, (max_compact_count + 63) / 64);
     int32_t support_features = *(attrs->GetAttrPointer<int32_t>(SUPPORT_FEATURES_INDEX));
     bool max_alpha_abs_grad_output = ((support_features & SF_MAX_ALPHA_GRAD_ABS_OUTPUT) != 0);
+    // Pose-refine (bit4) signal output contract, mirroring
+    // calc_render_bwd_clip_last_ids: the disabled bit may pass an empty ({0})
+    // scratch tensor, but the enabled bit must pass the real (B*C,16)/(B*C,9)
+    // buffer or the kernel atomics would write out of bounds. InferShape leaves
+    // these outputs unknown, so host tiling is the shape gate.
+    if ((static_cast<uint32_t>(support_features) & SF_CAMERA_GRAD) != 0U) {
+        const gert::StorageShape* vViewmatsShape = context->GetOutputShape(V_VIEWMATS_PTR_INDEX);
+        const gert::StorageShape* vKsShape = context->GetOutputShape(V_KS_PTR_INDEX);
+        OP_CHECK_NULL_WITH_CONTEXT(context, vViewmatsShape);
+        OP_CHECK_NULL_WITH_CONTEXT(context, vKsShape);
+        const int64_t expectViewmats = slice_count * VIEWMATS_COLS;
+        const int64_t expectKs = slice_count * KS_COLS;
+        if (vViewmatsShape->GetStorageShape().GetShapeSize() != expectViewmats) {
+            OP_LOGE(context->GetNodeName(),
+                    "v_viewmats output size must be %ld (B*C*16) when support_features bit4 (camera grad) is set, got %ld",
+                    static_cast<long>(expectViewmats),
+                    static_cast<long>(vViewmatsShape->GetStorageShape().GetShapeSize()));
+            return ge::GRAPH_FAILED;
+        }
+        if (vKsShape->GetStorageShape().GetShapeSize() != expectKs) {
+            OP_LOGE(context->GetNodeName(),
+                    "v_ks output size must be %ld (B*C*9) when support_features bit4 (camera grad) is set, got %ld",
+                    static_cast<long>(expectKs),
+                    static_cast<long>(vKsShape->GetStorageShape().GetShapeSize()));
+            return ge::GRAPH_FAILED;
+        }
+    }
     tiling.set_image_width(width);
     tiling.set_image_height(height);
     tiling.set_chunk_stride(chunk_stride);

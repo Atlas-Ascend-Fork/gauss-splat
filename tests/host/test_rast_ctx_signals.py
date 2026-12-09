@@ -73,6 +73,45 @@ class RastCtxSignalPreallocTest(unittest.TestCase):
         v_colors = ctx.outputs_for_proj_backward()[4]
         self.assertEqual(tuple(v_colors.shape), (1, 3, 5))
 
+    def test_camera_grad_enable_allocates_camera_buffers(self):
+        ctx = RastCtx()
+        ctx.prealloc_if_need(1, 2, 5, 'cpu', OutputConfig(camera_grad_enable=True))
+        vm = ctx.proj_backward_outputs["v_viewmats"]
+        ks = ctx.proj_backward_outputs["v_ks"]
+        self.assertIsNotNone(vm)
+        self.assertIsNotNone(ks)
+        self.assertEqual(tuple(vm.shape), (1, 2, 16))
+        self.assertEqual(tuple(ks.shape), (1, 2, 9))
+        self.assertEqual(float(vm.abs().max()), 0.0)
+        self.assertEqual(float(ks.abs().max()), 0.0)
+
+    def test_camera_grad_enable_off_leaves_camera_buffers_none(self):
+        ctx = RastCtx()
+        ctx.prealloc_if_need(1, 2, 5, 'cpu', OutputConfig(camera_grad_enable=False))
+        self.assertIsNone(ctx.proj_backward_outputs["v_viewmats"])
+        self.assertIsNone(ctx.proj_backward_outputs["v_ks"])
+
+    def test_camera_grad_enable_shape_change_reallocates(self):
+        ctx = RastCtx()
+        ctx.prealloc_if_need(1, 2, 5, 'cpu', OutputConfig(camera_grad_enable=True))
+        ctx.proj_backward_outputs["v_viewmats"].fill_(1.0)
+        ctx.proj_backward_outputs["v_ks"].fill_(2.0)
+        ctx.prealloc_if_need(2, 3, 7, 'cpu', OutputConfig(camera_grad_enable=True))
+        vm = ctx.proj_backward_outputs["v_viewmats"]
+        ks = ctx.proj_backward_outputs["v_ks"]
+        self.assertEqual(tuple(vm.shape), (2, 3, 16))
+        self.assertEqual(tuple(ks.shape), (2, 3, 9))
+        self.assertEqual(float(vm.abs().max()), 0.0)
+        self.assertEqual(float(ks.abs().max()), 0.0)
+
+    def test_camera_grad_enable_toggle_on_after_off(self):
+        ctx = RastCtx()
+        ctx.prealloc_if_need(1, 1, 5, 'cpu', OutputConfig(camera_grad_enable=False))
+        self.assertIsNone(ctx.proj_backward_outputs["v_viewmats"])
+        ctx.prealloc_if_need(1, 1, 5, 'cpu', OutputConfig(camera_grad_enable=True))
+        self.assertIsNotNone(ctx.proj_backward_outputs["v_viewmats"])
+        self.assertIsNotNone(ctx.proj_backward_outputs["v_ks"])
+
 
 if __name__ == '__main__':
     unittest.main()

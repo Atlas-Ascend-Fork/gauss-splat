@@ -554,6 +554,7 @@ aclnnStatus aclnnFullyFusedProjectionBwd(
   - bit2（4）：投影反向已筛选，输入（`means`、`quats`、`scales`、`conics`、`viewmats`、`Ks` 及各梯度）为筛选后的紧凑排布，(batch, camera) 维合并为 `batch_size*camera_num`，并需提供 `denseIndices`、`cnt`。
   - bit3（8）：额外输出 alpha max 与梯度绝对值，`vColorsCulling` 与 `vColors` 的通道数（color_dims）由3变为6。
   - bit4（16）：输出相机位姿梯度（仅 A5/Ascend 950 路径支持）。置位时写出 `vViewmats`（视图变换矩阵梯度）与 `vKs`（内参梯度，仅 fx/fy/cx/cy 四项）；未置位或 A2/A3 路径不写出，对应输出保持调用方传入的值（通常预清零为0）。
+  - 当 bit4 置位时，`vViewmats`、`vKs` 必须为合法且尺寸正确的非空张量：`vViewmats` 元素数须等于 `B*C*16`（与输入 `viewmats` 一致），`vKs` 元素数须等于 `B*C*9`（与输入 `Ks` 一致）；否则算子在校验阶段（host tiling / 前端 `TORCH_CHECK`）返回失败，不会越界写入。bit4 未置位时允许传入空张量占位（kernel 跳过写入）。
 - 当 bit2 置位时，`denseIndices` 与 `cnt` 用于将紧凑位置映射回原始密集高斯球下标；`cnt` 元素的取值范围为 `[0, gaussian_num]`，`maxCompactCount` 应不小于 `cnt` 的最大值。
 - 各产品路径实际写出（有效）的输出不同：
   - Atlas A2/A3：输出 `vPW`、`vQuats`、`vScales`、`vR`、`vColors`、`vOpacities`；`vViewmats`、`vKs`、`dLdvi`、`dLdsigma` 为预留输出（不写出）。

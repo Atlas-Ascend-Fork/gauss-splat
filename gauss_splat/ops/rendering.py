@@ -55,9 +55,10 @@ class ConfigData(NamedTuple):
     channel_first: bool = False          # 数据布局方式, True：通道数据为第一维
     clamp_color_min: bool = True         # 颜色曝光时是否做clamp到0的处理
     bg_color: Optional[Tensor] = None    # 背景色
-    alpha_max_enable: bool = False           # 是否计算Per-Gaussian 最大α_T
-    grad_abs_enable: bool = False            # 是否计算绝对值梯度
+    alpha_max_enable: bool = False       # 是否计算Per-Gaussian 最大α_T
+    grad_abs_enable: bool = False        # 是否计算绝对值梯度
     bbox_mult: float = 1.0               # FastGS紧凑盒乘数：内核级tile覆盖盒收缩（1.0=原行为），误用仅优雅降质
+    camera_grad_enable: bool = False     # 是否计算相机位姿（内外参）梯度
 
 
 class ConfigExtra(NamedTuple):
@@ -277,7 +278,8 @@ class Rasterizer:
             channel_first=is_channel_first,
             bg_color=_resolve_bg_color(splats),
             alpha_max_enable=splats.get("alpha_max_enable", False),
-            grad_abs_enable=splats.get("grad_abs_enable", False)
+            grad_abs_enable=splats.get("grad_abs_enable", False),
+            camera_grad_enable=splats.get("camera_grad_enable", False)
         )
 
         ### invoke enhance api
@@ -361,6 +363,7 @@ class Rasterizer:
         output_config = OutputConfig(
             alpha_max_enable=config.alpha_max_enable,
             grad_abs_enable=config.grad_abs_enable,
+            camera_grad_enable=config.camera_grad_enable,
         )
         rast_ctx.prealloc_if_need(B, C, num_gs, means.device, output_config)
         vi = torch.ones(B, C, num_gs, dtype=torch.float32, device=means.device)

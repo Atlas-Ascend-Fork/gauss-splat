@@ -9,6 +9,7 @@
 
 import math
 import gc
+import os
 
 import numpy as np
 import torch
@@ -620,6 +621,93 @@ class TestRasterizerSignalRemap(TestCase):
         self.assertTrue(torch.allclose(
             grad, meta_both["grad_abs"].detach().reshape(2, -1),
             rtol=1e-5, atol=1e-6))
+
+
+class TestRasterizerPoseRefine(TestCase):
+    """Config-driven camera-gradient buffers (camera_grad_enable) on arch35."""
+
+    N = 64
+
+    def setUp(self):
+        if not getattr(gsplat_c, "use_arch35", False):
+            self.skipTest("pose refine camera grads are arch35-only")
+
+    def _gen_visible(self, pose):
+        torch.manual_seed(7)
+        means = torch.randn(3, self.N, device="npu") * 0.2
+        means[2] += 3.0                       # in front of an identity camera looking +z
+        quats = torch.tensor([[1.0], [0.0], [0.0], [0.0]], device="npu").repeat(1, self.N)
+        scales = torch.log(torch.full((3, self.N), 0.1, device="npu"))
+        opacities = torch.logit(torch.full((self.N,), 0.8, device="npu"))
+        sh = torch.zeros(1, 3, self.N, device="npu")
+        return {
+            "means": means.contiguous().detach().requires_grad_(True),
+            "quats": quats.contiguous(),
+            "scales": scales,
+            "opacities": opacities,
+            "sh": sh,
+            "is_channel_first": True,
+            "alpha_max_enable": False,
+            "grad_abs_enable": False,
+            "camera_grad_enable": pose,
+        }
+
+    def _run(self, pose, require_camera_grad, diff_inv):
+        splats = self._gen_visible(pose)
+        camtoworlds, ks, mode = self._gen_camera()
+        camtoworlds = camtoworlds.detach().requires_grad_(require_camera_grad)
+        ks = ks.detach().requires_grad_(require_camera_grad)
+        old = os.environ.get("GS_INV4X4_PYTHON")
+        if diff_inv:
+            os.environ["GS_INV4X4_PYTHON"] = "1"
+        try:
+            rasterizer = Rasterizer()
+            colors, _, meta = rasterizer.rasterization(
+                cam=(camtoworlds, ks, mode), size=(64, 64), tile_size=32,
+                active_sh_degree=0, splats=splats)
+            self.assertGreater(meta["gaussian_ids"].numel(), 0)
+            vm = rasterizer.rast_ctx.proj_backward_outputs["v_viewmats"]
+            ksb = rasterizer.rast_ctx.proj_backward_outputs["v_ks"]
+            colors.sum().backward()
+        finally:
+            if old is None:
+                os.environ.pop("GS_INV4X4_PYTHON", None)
+            else:
+                os.environ["GS_INV4X4_PYTHON"] = old
+        return camtoworlds, ks, vm, ksb
+
+    @staticmethod
+    def _gen_camera():
+        camtoworlds = torch.eye(4, device="npu").unsqueeze(0)
+        ks = torch.tensor([[[50.0, 0.0, 32.0], [0.0, 50.0, 32.0], [0.0, 0.0, 1.0]]], device="npu")
+        return camtoworlds, ks, "RGB"
+
+    def test_config_camera_grad_enable_allocates_and_computes_camera_grad(self):
+        cam, ks, vm, ksb = self._run(pose=True, require_camera_grad=True, diff_inv=True)
+        self.assertIsNotNone(vm)
+        self.assertIsNotNone(ksb)
+        self.assertEqual(tuple(vm.shape), (1, 1, 16))
+        self.assertEqual(tuple(ksb.shape), (1, 1, 9))
+        self.assertGreater(float(vm.abs().sum()), 0.0)
+        self.assertGreater(float(ksb.abs().sum()), 0.0)
+        self.assertIsNotNone(cam.grad)
+        self.assertIsNotNone(ks.grad)
+
+    def test_camera_grad_enable_off_skips_camera_buffers(self):
+        cam, ks, vm, ksb = self._run(pose=False, require_camera_grad=False, diff_inv=False)
+        self.assertIsNone(vm)
+        self.assertIsNone(ksb)
+        self.assertIsNone(cam.grad)
+        self.assertIsNone(ks.grad)
+
+    def test_camera_grad_enable_off_ignores_requires_grad(self):
+        # Pure config gate: without camera_grad_enable the camera-grad buffers are NOT
+        # allocated even if viewmats/ks require grad; ks (only consumed by the
+        # projection) gets no gradient. This documents the explicit opt-in contract.
+        cam, ks, vm, ksb = self._run(pose=False, require_camera_grad=True, diff_inv=True)
+        self.assertIsNone(vm)
+        self.assertIsNone(ksb)
+        self.assertIsNone(ks.grad)
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ static const int64_t VCOLOR_DIM = 3;
 static const int64_t VCOLOR_EXT_DIM = 6;
 static const uint32_t SF_DEPTH_CORRECT = (1 << 0);
 static const uint32_t SF_PROJ_BACKWARD_CULLING = (1 << 2);
+static const uint32_t SF_CAMERA_GRAD = (1 << 4);
 constexpr int32_t OUTPUT_NUM = 10;
 
 void AllocOptionalInputs(
@@ -143,6 +144,24 @@ fully_fused_projection_bwd(
     at::Tensor v_ks = outputs[7];
     at::Tensor dL_dvi = outputs[8];
     at::Tensor dL_dsigma = outputs[9];
+
+    // Pose-refine (bit4) output contract: when camera grads are enabled the
+    // kernel atomically accumulates into v_viewmats/v_ks, so they must be
+    // float tensors on the same device with exactly the same element count as
+    // the viewmats/Ks inputs (B*C*16 / B*C*9). When the bit is off the kernel
+    // skips all writes and an empty scratch tensor is acceptable.
+    if ((support_features & SF_CAMERA_GRAD) != 0) {
+        TORCH_CHECK(v_viewmats.defined() && v_viewmats.scalar_type() == at::kFloat &&
+                        v_viewmats.device() == means.device() && v_viewmats.numel() == viewmats.numel(),
+                    "v_viewmats must be a float tensor on the same device with numel == viewmats.numel() "
+                    "(B*C*16) when support_features bit4 (camera grad) is set; got numel=",
+                    v_viewmats.defined() ? v_viewmats.numel() : -1);
+        TORCH_CHECK(v_ks.defined() && v_ks.scalar_type() == at::kFloat && v_ks.device() == means.device() &&
+                        v_ks.numel() == Ks.numel(),
+                    "v_ks must be a float tensor on the same device with numel == Ks.numel() "
+                    "(B*C*9) when support_features bit4 (camera grad) is set; got numel=",
+                    v_ks.defined() ? v_ks.numel() : -1);
+    }
 
     // Optional inputs stay untouched on arch22 (its tiling records their presence and
     // the kernel branches accordingly). The A5 kernel has no presence branch and reads

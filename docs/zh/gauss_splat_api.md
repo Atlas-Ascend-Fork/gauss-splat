@@ -41,6 +41,7 @@
   - `bg_color` (Tensor/tuple/list, optional): A5 `clip_lastids` 专用背景色 RGB，形状 (3,)；None 表示关闭；传入即启用背景色；Tensor 可设置 `requires_grad`。
   - `alpha_max_enable` (bool, optional): A5 `clip_lastids` 下是否预分配并输出 Per-Gaussian 最大 `α·T` 稠密化信号，默认 False。该开关在初始化时确定，运行期不支持切换。
   - `grad_abs_enable` (bool, optional): A5 `clip_lastids` 下是否预分配并输出绝对值梯度稠密化信号，默认 False。该开关在初始化时确定，运行期不支持切换。
+  - `camera_grad_enable` (bool, optional): A5 下是否启用相机位姿（视图矩阵/内参）梯度，默认 False。**纯 config 门控**：仅当为 True 时才在 `RastCtx` 预分配 `v_viewmats`/`v_ks` 并置 `support_features` bit4；仅对 `viewmats`/`Ks` 设 `requires_grad` 不会自动计算。该开关在初始化时确定，运行期不支持切换。
 - `camera_model` (str): 相机模型，可选值: "pinhole", "ortho", "fisheye"，默认为"pinhole"
 
 **返回值**:
@@ -71,6 +72,8 @@ render_colors, render_depth, info = rasterizer.rasterization(
 
 > **`alpha_max_enable`/`grad_abs_enable` 稠密化信号的使用限制：不支持多图 overlap。** 开启这两个信号时，当前实现只支持“一次 forward → 一次 backward → 再处理下一张图”的顺序调用。不要在同一个 `Rasterizer` 上先 forward 多张图、再统一 backward（包括梯度累积、多 loss 合并、checkpoint 重算等会让多个计算图同时存活的场景）。`RastCtx` 中的 `alpha_max`、`grad_abs` 的 buffer 会跨图复用，长期保留 `info`/输出还会拖住 autograd 节点和显存。若业务需要多图累积，需要为每个 graph 提供独立的 `RastCtx`/信号 buffer（当前未提供），或改为逐图 forward→backward 完成后再处理下一张。未开启这两个信号时，本条限制不涉及这两个 buffer。
 
+> **相机位姿梯度（`camera_grad_enable`）使用说明：** 仅 A5（arch35）支持。启用需同时满足：`splats["camera_grad_enable"]=True`、调用 `rasterization` 时 `camtoworlds`/`Ks` 设置 `requires_grad`，且设置环境变量 `GS_INV4X4_PYTHON=1`（否则 `_inv4x4` 走 detach 的 numpy 路径，位姿梯度断图无法回传）。`v_viewmats`/`v_ks` 为 `RastCtx` 预分配缓冲，反向以 `AtomicAdd` 累加，每步反向前由 `RastCtx` 自动清零。Atlas A2/A3 不写出相机梯度（保持 0）。多图限制与上面的稠密化信号相同：请按“一张图 forward→backward 完成后再处理下一张”。
+
 ---
 
 ### 2. projection_three_dims_gaussian_fused
@@ -91,7 +94,7 @@ render_colors, render_depth, info = rasterizer.rasterization(
 - `ks` (Tensor): 相机内参矩阵，形状 (B, C, 3, 3)
 - `vi` (Tensor): 可见性权重，形状 (B, C, N)
 - `sigma` (Tensor): 过滤尺度，形状 (1,)
-- `rast_ctx` (RastCtx, optional): 光栅化上下文，默认自动创建
+- `rast_ctx` (RastCtx, optional): 光栅化上下文，默认自动创建。A5 下如需相机位姿梯度，需先以 `OutputConfig(camera_grad_enable=True)` 调用 `prealloc_if_need` 预分配 `v_viewmats`/`v_ks`；反向据此置 `support_features` bit4（纯 config 门控，仅设 `requires_grad` 不会启用）
 - `width` (int): 图像宽度
 - `height` (int): 图像高度
 - `eps` (float): 加到投影后2D协方差矩阵两个对角元素上的正则项，默认0.3；不是最小高斯半径筛选阈值
@@ -112,6 +115,8 @@ render_colors, render_depth, info = rasterizer.rasterization(
 - `cnt` (Tensor): 有效高斯点数量, 形状 (B, C)
 - `proj_filter` (Tensor): 投影可见性过滤结果；A2/A3 上形状为 (B, C, ceil(N/8))
 - `vi_culling` (Tensor): 过滤后的可见性，形状 (B, C, N)
+
+> **相机位姿梯度**：仅当 `rast_ctx` 以 `OutputConfig(camera_grad_enable=True)` 预分配了 `v_viewmats`/`v_ks` 时，反向才会返回 `viewmats`/`ks` 的梯度（`support_features` bit4）。该开关为纯 config 门控，仅对输入设 `requires_grad` 不会自动启用；并且需要 `GS_INV4X4_PYTHON=1` 才能让 `camtoworlds` 的梯度经 `_inv4x4` 回传。仅 A5（arch35）支持。
 
 **示例**:
 

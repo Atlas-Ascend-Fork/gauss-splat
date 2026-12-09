@@ -41,6 +41,7 @@ Renders 3D Gaussian point clouds to 2D images.
   - `bg_color` (Tensor/tuple/list, optional): background RGB for A5 `clip_lastids`, shape (3,); None disables it; passing it enables background blending; the Tensor may have `requires_grad`.
   - `alpha_max_enable` (bool, optional): whether to preallocate and expose the per-Gaussian max `α·T` densification signal on A5 `clip_lastids`; default False. This switch is fixed at initialization time and cannot be changed at runtime.
   - `grad_abs_enable` (bool, optional): whether to preallocate and expose the absolute-gradient densification signal on A5 `clip_lastids`; default False. This switch is fixed at initialization time and cannot be changed at runtime.
+  - `camera_grad_enable` (bool, optional): whether to enable camera pose (view matrix / intrinsics) gradients on A5; default False. **Pure config gate**: `v_viewmats`/`v_ks` are preallocated in `RastCtx` and `support_features` bit4 is set only when this is True; merely setting `requires_grad` on `viewmats`/`Ks` does NOT enable it. Fixed at initialization time; cannot be changed at runtime.
 - `camera_model` (str): Camera model, optional values: "pinhole", "ortho", "fisheye", default is "pinhole"
 
 **Return Values**:
@@ -71,6 +72,8 @@ render_colors, render_depth, info = rasterizer.rasterization(
 
 > **Usage limitation for the `alpha_max_enable`/`grad_abs_enable` densification signals: multi-image overlap is not supported.** When these two signals are enabled, the current implementation only supports "one forward → one backward → next image". Do not forward multiple images on the same `Rasterizer` and then run a single/combined backward (including gradient accumulation, multi-loss merging, or checkpoint recompute that keep multiple autograd graphs alive). The `alpha_max`/`grad_abs` signal buffers in `RastCtx` are reused across graphs; retaining `info`/signal outputs also pins autograd nodes and memory. For multi-image accumulation, each graph needs its own `RastCtx`/signal buffers (not provided yet), or process images one by one with forward→backward completed before the next image. When these two signals are disabled, this limitation does not involve these two buffers.
 
+> **Camera pose gradients (`camera_grad_enable`) usage:** supported on A5 (arch35) only. Enabling requires all of: `splats["camera_grad_enable"]=True`, `requires_grad` on `camtoworlds`/`Ks` when calling `rasterization`, and the environment variable `GS_INV4X4_PYTHON=1` (otherwise `_inv4x4` takes the detach-based numpy path and the pose gradient graph is broken). `v_viewmats`/`v_ks` are `RastCtx` preallocated buffers accumulated with `AtomicAdd` in backward and zeroed by `RastCtx` before each backward. Atlas A2/A3 does not write camera gradients (they stay 0). The multi-image limitation is the same as above: run one image's forward→backward before the next.
+
 ---
 
 ### 2. projection_three_dims_gaussian_fused
@@ -91,7 +94,7 @@ render_colors, render_depth, info = rasterizer.rasterization(
 - `ks` (Tensor): Camera intrinsic matrix, shape (B, C, 3, 3)
 - `vi` (Tensor): Visibility weights, shape (B, C, N)
 - `sigma` (Tensor): Filtering scale, shape (1,)
-- `rast_ctx` (RastCtx, optional): Rasterization context; created automatically by default
+- `rast_ctx` (RastCtx, optional): Rasterization context; created automatically by default. On A5, camera pose gradients require calling `prealloc_if_need` with `OutputConfig(camera_grad_enable=True)` first to preallocate `v_viewmats`/`v_ks`; backward then sets `support_features` bit4 (pure config gate; setting `requires_grad` alone does NOT enable it)
 - `width` (int): Image width
 - `height` (int): Image height
 - `eps` (float): Regularization term added to both diagonal entries of the projected 2D covariance matrix, default 0.3; this is not a minimum Gaussian radius culling threshold
@@ -112,6 +115,8 @@ render_colors, render_depth, info = rasterizer.rasterization(
 - `cnt` (Tensor): Number of valid Gaussian points, shape (B, C)
 - `proj_filter` (Tensor): Projection visibility filter, shape (B, C, ceil(N/8)) on A2/A3
 - `vi_culling` (Tensor): Visibility values after filtering, shape (B, C, N)
+
+> **Camera pose gradients**: only when `rast_ctx` has preallocated `v_viewmats`/`v_ks` via `OutputConfig(camera_grad_enable=True)` does backward return gradients for `viewmats`/`ks` (`support_features` bit4). This is a pure config gate; setting `requires_grad` on the inputs alone does NOT enable it, and `GS_INV4X4_PYTHON=1` is required so the `camtoworlds` gradient can flow back through `_inv4x4`. A5 (arch35) only.
 
 **Example**:
 

@@ -165,6 +165,10 @@ class ProjectionThreeDimsGaussianFused(Function):
         height = ctx.height
         alpha_max = ctx.alpha_max
         grad_abs = ctx.grad_abs
+        # Pose refine follows the alpha_max/grad_abs switch pattern: rast_ctx only
+        # allocates v_viewmats/v_ks when OutputConfig.camera_grad_enable is set, so their
+        # presence (instead of needs_input_grad) is what toggles support bit4.
+        has_pose = outputs[6] is not None          # [6] == v_viewmats (see order above)
         v_means2d, v_depths, v_conics, v_opacities_culling, v_radii, v_covar2d, v_colors_culling, v_cnt, v_proj_filter, v_vi_culling = v_args
         
         B, C, N = means.shape[0], viewmats.shape[1], means.shape[-1]
@@ -184,8 +188,9 @@ class ProjectionThreeDimsGaussianFused(Function):
                     "covars-direct path does not support backward (no quat/scales "
                     "to differentiate); use the quat/scales path for training.")
             support_features |= (1 << 2)
-            # bit4: camera gradients are needed (pose_refine / test refine).
-            if ctx.needs_input_grad[6] or ctx.needs_input_grad[7]:
+            # bit4: camera gradients, toggled by whether rast_ctx allocated the
+            # pose-refine buffers (config-driven).
+            if has_pose:
                 support_features |= (1 << 4)
             means = means.reshape(BC, 3, N)
             quats = quats.reshape(BC, 4, N)
@@ -230,6 +235,15 @@ class ProjectionThreeDimsGaussianFused(Function):
             v_colors_culling = torch.cat((v_colors_culling, alpha_ch, grad_ch), dim=1)
 
         [output.zero_() for output in outputs if output is not None]
+        # Only v_viewmats/v_ks (indices 6/7) can be unallocated (pose refine off).
+        # They are REQUIRED outputs of the bwd op, so hand the op one shared empty
+        # scratch tensor; the kernel skips writes when bit4 is off, mirroring
+        # calc_render_bwd_clip_lastids.
+        op_outputs = list(outputs)
+        if not has_pose:
+            pose_scratch = torch.empty(0, device=means.device, dtype=torch.float32)
+            op_outputs[6] = pose_scratch   # v_viewmats
+            op_outputs[7] = pose_scratch   # v_ks
         v_pw, v_quats, v_scales, v_r, v_colors, v_opacities, v_viewmats, v_ks, v_vi, v_sigma = \
             fully_fused_projection_bwd(
                 means,
@@ -256,7 +270,7 @@ class ProjectionThreeDimsGaussianFused(Function):
                 height,
                 max_compact_count,
                 support_features,
-                outputs
+                op_outputs
         )
 
         ### copy alpha max and grad abs out (compact -> original dense remap, per signal).
@@ -277,8 +291,8 @@ class ProjectionThreeDimsGaussianFused(Function):
             v_colors = v_colors[:, :3, :].contiguous()
 
         ### deflate the v_viewmats and v_ks (pose refine)
-        v_viewmats = None if v_viewmats is None else v_viewmats.view(B, C, 4, 4)
-        v_ks = None if v_ks is None else v_ks.view(B, C, 3, 3)
+        v_viewmats = v_viewmats.view(B, C, 4, 4) if has_pose else None
+        v_ks = v_ks.view(B, C, 3, 3) if has_pose else None
 
         ### vi and sigma
         v_vi = v_vi.reshape(B, C, N) if v_vi is not None else None

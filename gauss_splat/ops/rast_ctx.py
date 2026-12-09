@@ -21,6 +21,7 @@ class Features:
 class OutputConfig(NamedTuple):
     alpha_max_enable: bool = False
     grad_abs_enable: bool = False
+    camera_grad_enable: bool = False
 
 class RastCtx:
     def __init__(self):
@@ -194,11 +195,12 @@ class RastCtx:
         if outputs["v_opacities"] is None or self.last_N != N:
             outputs["v_opacities"] = torch.zeros((B, N), device=device, dtype=torch.float32)
 
-        if outputs["v_viewmats"] is None:
-            outputs["v_viewmats"] = torch.zeros((B, C, 16), device=device, dtype=torch.float32)
+        if output_config.camera_grad_enable:
+            if outputs["v_viewmats"] is None:
+                outputs["v_viewmats"] = torch.zeros((B, C, 16), device=device, dtype=torch.float32)
 
-        if outputs["v_ks"] is None:
-            outputs["v_ks"] = torch.zeros((B, C, 9), device=device, dtype=torch.float32)
+            if outputs["v_ks"] is None:
+                outputs["v_ks"] = torch.zeros((B, C, 9), device=device, dtype=torch.float32)
 
         if outputs["dL_dvi"] is None or self.last_N != N:
             outputs["dL_dvi"] = torch.zeros((B * C, N), device=device, dtype=torch.float32)

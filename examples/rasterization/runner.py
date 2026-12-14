@@ -81,12 +81,17 @@ def _to_gaussian_data(splats: dict, is_channel_first: bool = False) -> GaussianD
     else:
         features_dc = colors[:, :1, :].contiguous()
         features_sh = colors[:, 1:, :].contiguous()
-    # CBS extras (absent on 3dgs): `features_sh` carries the Vi SH coefficients
-    # and is always created N-first [N, K, 3]; the channel-first path skips the
-    # automatic N-first conversion in `rasterize`, so normalise it here.
-    view_features = splats.get("features_sh", None)
-    if view_features is not None and is_channel_first:
-        view_features = view_features.permute(1, 2, 0).contiguous()
+    # CBS extras (absent on 3dgs): `features_do` / `features_ro` carry the Vi SH
+    # coefficients (degree-0 / higher orders) and are always created N-first
+    # [N, 1, 3] / [N, K-1, 3]; the channel-first path skips the automatic
+    # N-first conversion in `rasterize`, so normalise them here.
+    features_do = splats.get("features_do", None)
+    features_ro = splats.get("features_ro", None)
+    if is_channel_first:
+        if features_do is not None:
+            features_do = features_do.permute(1, 2, 0).contiguous()
+        if features_ro is not None:
+            features_ro = features_ro.permute(1, 2, 0).contiguous()
     return GaussianData(
         means=splats["means"],
         quats=splats["quats"],
@@ -94,7 +99,8 @@ def _to_gaussian_data(splats: dict, is_channel_first: bool = False) -> GaussianD
         opacities=splats["opacities"],
         features_dc=features_dc,
         features_sh=features_sh,
-        view_features=view_features,
+        features_do=features_do,
+        features_ro=features_ro,
         sigma=splats.get("sigma", None),
         weight_background=splats.get("weight_background", None),
     )

@@ -167,23 +167,20 @@ def create_splats_with_optimizers(
         params.append(("weight_background", weight_background, 0.01))
 
     if lc_wsr_enable:
-        # CBS view-importance (Vi) SH coefficients: 4th-degree basis (25), DC term
-        # 0.1/C0 so the initial Vi equals 0.1; higher orders get their gradient
-        # scaled by 1/20. Always N-first [N, K, 3], whatever the splats layout.
+        # CBS view-importance (Vi) SH coefficients, split like the customer
+        # pipeline (GaussianPhoto3D) into the degree-0 term `features_do` and
+        # the higher orders `features_ro`; the higher orders get a 1/20 learning
+        # rate instead of a gradient hook. DC term 0.1/C0 so the initial Vi
+        # equals 0.1. Always N-first, whatever the splats layout.
         sigma = torch.nn.Parameter(torch.tensor([1.0], dtype=torch.float32))
         params.append(("sigma", sigma, 0.1 * scene_scale))
         K = (CBS_CAMERA_SH_DEGREE + 1) ** 2
         features = torch.zeros((N, K, 3)).float()
         features[:, 0, :] = 0.1 * torch.ones((N, 3), dtype=torch.float) / C0
-        features_param = torch.nn.Parameter(features)
-
-        def features_grad_hook(grad):
-            grad_scaled = grad.clone()
-            grad_scaled[:, 1:, :] /= 20.0
-            return grad_scaled
-
-        features_param.register_hook(features_grad_hook)
-        params.append(("features_sh", features_param, 5e-2))
+        features_do = torch.nn.Parameter(features[:, :1, :].contiguous())   # [N, 1, 3]
+        features_ro = torch.nn.Parameter(features[:, 1:, :].contiguous())   # [N, K-1, 3]
+        params.append(("features_do", features_do, 5e-2))
+        params.append(("features_ro", features_ro, 5e-2 / 20))
 
     splats = torch.nn.ParameterDict({n: v for n, v, _ in params}).to(device)
     # Scale learning rate based on batch size, reference:

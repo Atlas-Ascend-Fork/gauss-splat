@@ -2,8 +2,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # CBS densification strategy (ported from the CBS reference pipeline): a
 # top-k gradient-budget grow (clone small / split large) plus screen-space
-# pruning, with CBS-specific handling of the Vi coefficients `features_sh`
-# (split clones share the Vi) and the global parameters `sigma` /
+# pruning, with CBS-specific handling of the Vi coefficients `features_do` /
+# `features_ro` (split clones share the Vi) and the global parameters `sigma` /
 # `weight_background` (never pruned or concatenated).
 # The upstream examples/gsplat/strategy/adc.py stays untouched.
 
@@ -16,8 +16,10 @@ import torch.nn as nn
 # Scene-global [1] parameters: not per-Gaussian, excluded from grow/prune.
 _GLOBAL_PARAMS = frozenset({"sigma", "weight_background"})
 # Per-Gaussian SH-like parameters whose high-order gradient hook must be
-# re-registered whenever the Parameter is rebuilt by grow/prune.
-_SH_LIKE_PARAMS = frozenset({"sh", "features_sh"})
+# re-registered whenever the Parameter is rebuilt by grow/prune. The CBS Vi
+# coefficients (`features_do` / `features_ro`) need no hook: their high orders
+# are scaled via a 1/20 learning rate instead (customer-pipeline convention).
+_SH_LIKE_PARAMS = frozenset({"sh"})
 
 
 def build_rotation(q):
@@ -92,7 +94,7 @@ class CBSADCStrategy:
 
     # Layout groups, set via set_channel_first():
     #   channel-first [D,N]: means, quats, scales; [K,3,N]: sh
-    #   N-first [N,...]: opacities, features_sh (always N-first)
+    #   N-first [N,...]: opacities, features_do / features_ro (always N-first)
     _CHANNEL_FIRST_PARAMS = frozenset()
     _SH_PARAMS = frozenset()
 
@@ -170,8 +172,8 @@ class CBSADCStrategy:
 
     def _register_hooks(self, name, param):
         if name in _SH_LIKE_PARAMS:
-            # `features_sh` is N-first in both layouts; only `sh` follows the
-            # channel-first groups.
+            # only `sh` follows the channel-first groups; the CBS Vi
+            # coefficients carry no hook (lr-scaled instead).
             register_sh_hook(param, is_channel_first=(name in self._SH_PARAMS))
 
     # ------------------------------------------------------------------
@@ -308,9 +310,10 @@ class CBSADCStrategy:
             "scales": new_scaling, "quats": new_rotation,
         }
         # Split children share the parent's Vi coefficients.
-        if "features_sh" in params_dict:
-            new_tensors["features_sh"] = (
-                params_dict["features_sh"][selected_pts_mask].repeat(N, 1, 1) / N)
+        for name in ("features_do", "features_ro"):
+            if name in params_dict:
+                new_tensors[name] = (
+                    params_dict[name][selected_pts_mask].repeat(N, 1, 1) / N)
 
         self.densification_postfix(optimizers, params_dict, new_tensors)
 
@@ -337,14 +340,15 @@ class CBSADCStrategy:
             "scales": self._select(params_dict["scales"], "scales", selected_pts_mask),
             "quats": self._select(params_dict["quats"], "quats", selected_pts_mask),
         }
-        if "features_sh" in params_dict:
-            # The clone shares the Vi with the parent: halve the parent's
-            # coefficients in place (keep the Parameter / grad hook alive).
-            sel = selected_pts_mask.unsqueeze(-1).unsqueeze(-1)
-            with torch.no_grad():
-                parent = params_dict["features_sh"]
-                parent.data = torch.where(sel, parent.data / 2, parent.data)
-            new_tensors["features_sh"] = params_dict["features_sh"][selected_pts_mask]
+        # The clone shares the Vi with the parent: halve the parent's
+        # coefficients in place (keep the Parameter / grad hook alive).
+        sel = selected_pts_mask.unsqueeze(-1).unsqueeze(-1)
+        for name in ("features_do", "features_ro"):
+            if name in params_dict:
+                with torch.no_grad():
+                    parent = params_dict[name]
+                    parent.data = torch.where(sel, parent.data / 2, parent.data)
+                new_tensors[name] = params_dict[name][selected_pts_mask]
 
         self.densification_postfix(optimizers, params_dict, new_tensors)
 

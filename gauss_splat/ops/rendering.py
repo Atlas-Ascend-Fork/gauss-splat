@@ -38,10 +38,14 @@ class GaussianData(NamedTuple):
     opacities: Tensor                    # 高斯球透明度
     features_dc: Optional[Tensor]        # 高斯球球谐DC系数
     features_sh: Optional[Tensor]        # 高斯球球谐SH高阶系数
-    # CBS (cube-based splatting) extras, ignored by the 3dgs pipeline. Layout follows
-    # the other fields: N-first [N,K,3] / [N] when channel_first=False, channel-first
-    # [K,3,N] otherwise; sigma and weight_background are [1] scalars.
-    view_features: Optional[Tensor] = None      # CBS 视角相关 Vi 的球谐系数（cbs splats["features_sh"]，仅通道 0 参与计算）
+    # CBS (cube-based splatting) extras, ignored by the 3dgs pipeline. The Vi SH
+    # coefficients follow the customer-pipeline split into the degree-0 term
+    # (`features_do`) and the higher orders (`features_ro`); layout follows the
+    # other fields: N-first [N,1,3] / [N,K-1,3] when channel_first=False,
+    # channel-first [1,3,N] / [K-1,3,N] otherwise. sigma and weight_background
+    # are [1] scalars.
+    features_do: Optional[Tensor] = None       # CBS 视角相关 Vi 的球谐DC（0阶）系数（cbs splats["features_do"]）
+    features_ro: Optional[Tensor] = None       # CBS 视角相关 Vi 的球谐高阶系数（cbs splats["features_ro"]）
     sigma: Optional[Tensor] = None              # CBS 深度修正 σ（lc_wsr），None 时取 1.0
     weight_background: Optional[Tensor] = None  # CBS 可学习背景权重，None 时取 0.1
 
@@ -163,19 +167,24 @@ class Rasterizer:
     def _gs_to_channel_first(gs: GaussianData) -> GaussianData:
         """Convert GaussianData from N-first to the internal channel-first layout.
 
-        N-first:       means/quats/scales [N,D], sh [N,K,3], view_features [N,K,3]
-        channel-first: means/quats/scales [D,N], sh [K,3,N], view_features [K,3,N]
+        N-first:       means/quats/scales [N,D], sh [N,K,3],
+                       features_do [N,1,3], features_ro [N,K-1,3]
+        channel-first: means/quats/scales [D,N], sh [K,3,N],
+                       features_do [1,3,N], features_ro [K-1,3,N]
         opacities are layout independent ([N] in both modes).
         """
         features_dc = gs.features_dc
         features_sh = gs.features_sh
-        view_features = gs.view_features
+        features_do = gs.features_do
+        features_ro = gs.features_ro
         if features_dc is not None and features_dc.dim() == 3:
             features_dc = features_dc.permute(1, 2, 0).contiguous()
         if features_sh is not None and features_sh.dim() == 3:
             features_sh = features_sh.permute(1, 2, 0).contiguous()
-        if view_features is not None and view_features.dim() == 3:
-            view_features = view_features.permute(1, 2, 0).contiguous()
+        if features_do is not None and features_do.dim() == 3:
+            features_do = features_do.permute(1, 2, 0).contiguous()
+        if features_ro is not None and features_ro.dim() == 3:
+            features_ro = features_ro.permute(1, 2, 0).contiguous()
         return GaussianData(
             means=gs.means.transpose(0, 1).contiguous(),
             quats=gs.quats.transpose(0, 1).contiguous(),
@@ -183,7 +192,8 @@ class Rasterizer:
             opacities=gs.opacities,
             features_dc=features_dc,
             features_sh=features_sh,
-            view_features=view_features,
+            features_do=features_do,
+            features_ro=features_ro,
             sigma=gs.sigma,
             weight_background=gs.weight_background,
         )
@@ -278,9 +288,10 @@ class Rasterizer:
     ) -> Tuple[Tensor, Tensor, Dict]:
         """Convenience wrapper over a ``splats`` dict.
 
-        Same contract for both backends; the CBS-only keys ``features_sh`` (Vi
-        coefficients), ``sigma`` and ``weight_background`` are picked up from
-        ``splats`` when present and ignored by the 3dgs pipeline.
+        Same contract for both backends; the CBS-only keys ``features_do`` /
+        ``features_ro`` (Vi SH coefficients), ``sigma`` and ``weight_background``
+        are picked up from ``splats`` when present and ignored by the 3dgs
+        pipeline.
         """
         ### wrapper gaussian-relatived data
         # No layout conversion here: pass the flag to `rasterize`, which owns the
@@ -293,12 +304,16 @@ class Rasterizer:
         else:
             features_dc = colors[:, :1, :].contiguous()     # [N, 1, 3]
             features_sh = colors[:, 1:, :].contiguous()     # [N, K-1, 3]
-        # The CBS training utils create `features_sh` as N-first [N, K, 3] whatever
-        # the splats layout; the channel-first path skips the automatic N-first
-        # conversion, so normalise it here.
-        view_features = splats.get("features_sh", None)
-        if view_features is not None and is_channel_first:
-            view_features = view_features.permute(1, 2, 0).contiguous()
+        # The CBS training utils create `features_do` / `features_ro` as N-first
+        # [N, 1, 3] / [N, K-1, 3] whatever the splats layout; the channel-first
+        # path skips the automatic N-first conversion, so normalise them here.
+        features_do = splats.get("features_do", None)
+        features_ro = splats.get("features_ro", None)
+        if is_channel_first:
+            if features_do is not None:
+                features_do = features_do.permute(1, 2, 0).contiguous()
+            if features_ro is not None:
+                features_ro = features_ro.permute(1, 2, 0).contiguous()
         gs = GaussianData(
             means=splats["means"],                          # [3, N] or [N, 3]
             quats=splats["quats"],                          # [4, N] or [N, 4]
@@ -306,7 +321,8 @@ class Rasterizer:
             opacities=splats["opacities"],                  # [N]
             features_dc=features_dc,
             features_sh=features_sh,
-            view_features=view_features,
+            features_do=features_do,
+            features_ro=features_ro,
             sigma=splats.get("sigma", None),
             weight_background=splats.get("weight_background", None),
         )
@@ -646,13 +662,16 @@ class Rasterizer:
         rast_ctx.prealloc_if_need(B, C, num_gs, means.device, output_config)
 
         vi = torch.ones(B, C, num_gs, dtype=torch.float32, device=means.device)
-        if gs.view_features is not None:
-            # View-importance Vi: SH over channel 0 of the CBS `features_sh`
-            # coefficients (same semantics as the CBS reference
-            # `camera_sh[:, :k, 0:1]`); the SH degree follows the colors.
-            assert_check(gs.view_features.shape[0] >= k,
-                         f"Invalid shape for view_features: {tuple(gs.view_features.shape)}; expected [K>={k},3,N]")
-            vi_coeffs = gs.view_features[:k, 0:1, :].contiguous().unsqueeze(0)   # [B, k, 1, N]
+        if gs.features_do is not None and gs.features_ro is not None:
+            # View-importance Vi: SH over channel 0 of the CBS Vi coefficients
+            # (same semantics as the CBS reference `camera_sh[:, :k, 0:1]`).
+            # The customer pipeline splits them into the degree-0 term
+            # (`features_do`) and the higher orders (`features_ro`); recombine
+            # to [K, 3, N] here. The SH degree follows the colors.
+            vi_sh = torch.cat([gs.features_do, gs.features_ro], dim=0).contiguous()
+            assert_check(vi_sh.shape[0] >= k,
+                         f"Invalid shape for features_do/features_ro: {tuple(vi_sh.shape)}; expected [K>={k},3,N]")
+            vi_coeffs = vi_sh[:k, 0:1, :].contiguous().unsqueeze(0)   # [B, k, 1, N]
             vi = spherical_harmonics(sh_degree, rays_d.reshape(B, 3, num_gs), vi_coeffs)
             vi = vi.expand(B, C, num_gs).contiguous()                # [B, C, N]
         sigma = (gs.sigma if gs.sigma is not None

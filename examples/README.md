@@ -75,7 +75,7 @@ python train.py --data_dir data/360_v2/garden --result_dir results/garden --is-c
 ```bash
 python train.py --render-backend cbs --data_dir data/360_v2/garden --result_dir results/garden_cbs
 
-# 可选：开启视角相关 Vi（新增 splats 参数 features_sh / sigma）、Vi weight loss、深度修正
+# 可选：开启视角相关 Vi（新增 splats 参数 features_do / features_ro / sigma）、Vi weight loss、深度修正
 python train.py --render-backend cbs --lc-wsr-enable --use-weight-loss --if-depth-correct \
     --data_dir data/360_v2/garden --result_dir results/garden_cbs
 
@@ -85,7 +85,7 @@ python train.py --render-backend cbs --lc-wsr-enable --use-weight-loss --if-dept
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `--render-backend` | `3dgs` | `3dgs`（A2/A3/A5）或 `cbs`（A5） |
-| `--lc-wsr-enable` | 关 | 创建 Vi 球谐系数 `features_sh`（`[N,25,3]`，DC 初值 0.1）与 `sigma`（单独 Adam），渲染时 Vi 随当步 SH 阶数计算 |
+| `--lc-wsr-enable` | 关 | 创建 Vi 球谐系数 `features_do`（`[N,1,3]`，DC 初值 0.1，lr 5e-2）与 `features_ro`（`[N,24,3]`，lr 5e-2/20）及 `sigma`（单独 Adam），渲染时拼接后按当步 SH 阶数计算 Vi |
 | `--use-weight-loss` | 关 | Vi weight 监督：9000 步起缓存各图深度，10000 步起计入损失 |
 | `--if-depth-correct` | 关 | `vi_culling = vi * max(0, 1 - depth/sigma)` |
 | `--learnable_background` | 关 | 可学习背景权重 `weight_background` |

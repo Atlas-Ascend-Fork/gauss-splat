@@ -115,14 +115,15 @@ class Config:
     depth_lambda: float = 1e-2
 
     # CBS (cube-based splatting) backend options; only effective with --render-backend cbs.
-    # View-importance (Vi) SH coefficients `features_sh` + `sigma` (lc_wsr), and the
-    # Vi weight supervision loss.
+    # View-importance (Vi) SH coefficients `features_do` / `features_ro` + `sigma`
+    # (lc_wsr), and the Vi weight supervision loss.
     use_weight_loss: bool = False
 
     # Depth correction: w(d) = max(0, 1-d/sigma) * vi
     if_depth_correct: bool = False
 
-    # Learnable view-dependent Vi coefficients (cbs splats["features_sh"] and "sigma")
+    # Learnable view-dependent Vi coefficients (cbs splats["features_do"] /
+    # ["features_ro"] and "sigma")
     lc_wsr_enable: bool = False
 
     # Learnable background weight (cbs splats["weight_background"])

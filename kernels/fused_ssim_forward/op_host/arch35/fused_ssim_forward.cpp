@@ -29,7 +29,14 @@ static const int64_t WINDOW_SIZE_ATTR_INDEX = 0;
 namespace optiling {
 static ge::graphStatus Tiling4FusedSsimForward(gert::TilingContext *context)
 {
-    auto platformInfo = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    if (context->GetAttrs() == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    auto platform = context->GetPlatformInfo();
+    if (platform == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    auto platformInfo = platform_ascendc::PlatformAscendC(platform);
     int64_t aivCoreNum = platformInfo.GetCoreNumAiv();
     if (aivCoreNum == 0) {
         return ge::GRAPH_FAILED;
@@ -39,7 +46,7 @@ static ge::graphStatus Tiling4FusedSsimForward(gert::TilingContext *context)
     }
 
     const gert::StorageShape *img1Shape = context->GetInputShape(IMG1_PTR_INDEX);
-    if (img1Shape == nullptr) {
+    if (img1Shape == nullptr || img1Shape->GetStorageShape().GetDimNum() != 4U) {
         return ge::GRAPH_FAILED;
     }
     int64_t b = img1Shape->GetStorageShape().GetDim(DIM_B);
@@ -52,7 +59,11 @@ static ge::graphStatus Tiling4FusedSsimForward(gert::TilingContext *context)
     }
 
     auto attrs = context->GetAttrs();
-    int64_t windowSize = *(attrs->GetAttrPointer<int32_t>(WINDOW_SIZE_ATTR_INDEX));
+    const int32_t *windowPtr = attrs->GetAttrPointer<int32_t>(WINDOW_SIZE_ATTR_INDEX);
+    if (windowPtr == nullptr || *windowPtr <= 0) {
+        return ge::GRAPH_FAILED;
+    }
+    int64_t windowSize = *windowPtr;
     int64_t radius = windowSize / 2;
 
     int64_t coresPerImage = aivCoreNum / bcNum;
@@ -117,6 +128,9 @@ static ge::graphStatus Tiling4FusedSsimForward(gert::TilingContext *context)
     tiling.set_numWChunks(numWChunks);
 
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
+    if (currentWorkspace == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
     currentWorkspace[0] = sysWorkspaceByteSize + static_cast<size_t>(userWsBytes) + RESERVED_WORKSPACE_SIZE;
 
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());

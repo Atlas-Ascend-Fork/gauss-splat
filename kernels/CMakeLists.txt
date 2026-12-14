@@ -102,7 +102,7 @@ if(BUILD_STAGE EQUAL 0)
                                                 -D_GLIBCXX_USE_CXX11_ABI=0)
   target_include_directories(ascend_all_ops PRIVATE ${CANN_INCLUDE_PATH})
   target_link_libraries(ascend_all_ops PRIVATE intf_pub exe_graph register
-                                                 tiling_api ascendcl)
+                                                 tiling_api ascendcl graph)
   add_custom_command(
     TARGET ascend_all_ops
     POST_BUILD
@@ -121,6 +121,7 @@ elseif(BUILD_STAGE EQUAL 1)
             register
             tiling_api
             ascendcl
+            graph
             -Wl,--whole-archive
             rt2_registry
             -Wl,--no-whole-archive)
@@ -144,6 +145,7 @@ elseif(BUILD_STAGE EQUAL 1)
             register
             tiling_api
             ascendcl
+            graph
             -Wl,--whole-archive
             rt2_registry
             -Wl,--no-whole-archive)

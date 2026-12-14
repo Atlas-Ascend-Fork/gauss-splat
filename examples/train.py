@@ -14,7 +14,6 @@ import torch_npu
 from gsplat.distributed import cli
 from rasterization.config import Arch22Config, Arch35Config, Config
 from rasterization.runner import Runner, is_arch35
-from rasterization.runner_cbs import RunnerCBS
 
 
 def _use_fastgs() -> bool:
@@ -27,6 +26,21 @@ def _use_fastgs() -> bool:
     if os.environ.get("FASTGS", "0").lower() in ("1", "true"):
         return True
     return "--fastgs" in sys.argv
+
+
+def _use_cbs() -> bool:
+    """CBS switch: `--render-backend cbs` (or `--render-backend=cbs`).
+
+    tyro parses the config class chosen by `select_config_cls`, so the backend
+    flag must be peeked from argv before parsing (same pattern as `--fastgs`).
+    """
+    argv = sys.argv
+    for i, arg in enumerate(argv):
+        if arg == "--render-backend" and i + 1 < len(argv):
+            return argv[i + 1] == "cbs"
+        if arg.startswith("--render-backend="):
+            return arg.split("=", 1)[1] == "cbs"
+    return False
 
 
 def migrate_legacy_splats(splats):
@@ -86,8 +100,11 @@ def main(local_rank: int, world_rank, world_size: int, cfg: Config):
     if cfg.__class__.__module__.startswith("fastgs_style"):
         from fastgs_style.runner import FastGSRunner
         runner_cls = FastGSRunner
+    elif cfg.__class__.__module__.startswith("cbs_style"):
+        from cbs_style.runner import CBSRunner
+        runner_cls = CBSRunner
     else:
-        runner_cls = RunnerCBS if cfg.render_backend == "cbs" else Runner
+        runner_cls = Runner
     runner = runner_cls(local_rank, world_rank, world_size, cfg)
     torch_npu.npu.synchronize()
 
@@ -188,6 +205,10 @@ def select_config_cls() -> type[Config]:
         # Lazy import: keeps the fastgs_style package off the plain path.
         from fastgs_style.config import FastGSConfig
         return FastGSConfig
+    if _use_cbs():
+        # Lazy import: keeps cbs_style (and its A5-only checks) off the plain path.
+        from cbs_style.config import CBSConfig
+        return CBSConfig
     return Arch35Config if is_arch35() else Arch22Config
 
 
@@ -206,7 +227,8 @@ if __name__ == "__main__":
     python -m train --fastgs --data_dir data/360_v2/garden --result_dir results/garden_fastgs
     FASTGS=1 python -m train --data_dir data/360_v2/garden --result_dir results/garden_fastgs
 
-    # CBS (cube-based splatting) backend, A5 only
+    # CBS (cube-based splatting) backend, A5 only: cbs_style/ package
+    # (--render-backend cbs selects CBSConfig + CBSRunner)
     python -m train --render-backend cbs --data_dir data/360_v2/garden --result_dir results/garden_cbs
     # optional: --lc-wsr-enable --use-weight-loss --if-depth-correct
     ```

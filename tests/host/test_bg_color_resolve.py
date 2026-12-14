@@ -125,7 +125,7 @@ class TestRasterizationBgWiring(unittest.TestCase):
             captured["bg"] = config.bg_color
             return (torch.zeros(1, 3, 8, 8), torch.zeros(1, 8, 8), None, {})
 
-        with mock.patch.object(Rasterizer, "_rasterization", fake):
+        with mock.patch.object(Rasterizer, "_rasterization_3dgs", fake):
             rasterizer = Rasterizer()
             cam = (torch.eye(4, dtype=torch.float32).unsqueeze(0),
                    torch.eye(3, dtype=torch.float32).unsqueeze(0), "RGB")

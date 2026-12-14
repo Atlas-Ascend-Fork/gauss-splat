@@ -50,7 +50,7 @@ def load_rasterization_method():
     path = ROOT / "gauss_splat" / "ops" / "rendering.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     rasterizer = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Rasterizer")
-    method = next(node for node in rasterizer.body if isinstance(node, ast.FunctionDef) and node.name == "_rasterization")
+    method = next(node for node in rasterizer.body if isinstance(node, ast.FunctionDef) and node.name == "_rasterization_3dgs")
     data_types = [node for node in tree.body if isinstance(node, ast.ClassDef)
                   and node.name in ("GaussianData", "CameraData", "ConfigData")]
     validators = [node for node in tree.body if isinstance(node, ast.FunctionDef)
@@ -92,7 +92,7 @@ class MultiCameraDispatchTest(unittest.TestCase):
             def __init__(self):
                 self.calls = calls
 
-            def _rasterization(self, view_gs, view_camera, view_config, ctx, config_extra=None):
+            def _rasterization_3dgs(self, view_gs, view_camera, view_config, ctx, config_extra=None):
                 self.calls.append((view_camera.w2c.camera_index, ctx, view_gs, view_config))
                 info = {
                     "means2d": TensorStub((1, 1, 2, 5), True),
@@ -102,7 +102,7 @@ class MultiCameraDispatchTest(unittest.TestCase):
                 alpha = TensorStub((1, 64, 64, 1), True) if with_alpha else None
                 return TensorStub((1, 64, 64, 3), True), TensorStub((1, 64, 64, 1), True), alpha, info
 
-        colors, depths, alpha, info = ns["_rasterization"](
+        colors, depths, alpha, info = ns["_rasterization_3dgs"](
             RecordingRasterizer(), gs, camera, config)
         self.assertEqual([call[0] for call in calls], [0, 1])
         self.assertIsNot(calls[0][1], calls[1][1])
@@ -176,7 +176,7 @@ class MultiCameraAutogradTest(unittest.TestCase):
 
         class Renderer:
             @classmethod
-            def _rasterization(cls, view_gs, view_camera, config, ctx, config_extra=None):
+            def _rasterization_3dgs(cls, view_gs, view_camera, config, ctx, config_extra=None):
                 index = int(view_camera.w2c[0, 0, 3].item())
                 m = (view_gs.means[:2] * (index + 1))[None, None]
                 originals.append(m)
@@ -190,7 +190,7 @@ class MultiCameraAutogradTest(unittest.TestCase):
                 image = (m * (index + 1)).sum().reshape(1, 1, 1, 1)
                 return image, image, None, info
 
-        images, _, _, info = ns["_rasterization"](Renderer(), gs, camera, config)
+        images, _, _, info = ns["_rasterization_3dgs"](Renderer(), gs, camera, config)
         strategy = load_strategy(name)
         params = {"means": torch.zeros(4, 3)}
         state = dict(grad2d=None, count=None, radii=None)

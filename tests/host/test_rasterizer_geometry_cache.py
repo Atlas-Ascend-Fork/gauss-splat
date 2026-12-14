@@ -105,7 +105,7 @@ def render(rasterizer, size, tile_size, device="cpu"):
         image = rasterizer.tile2image(tiles, height, width)
         return image, None, None, {}
 
-    with mock.patch.object(rasterizer, "_rasterization", side_effect=mock_pipeline):
+    with mock.patch.object(rasterizer, "_rasterization_3dgs", side_effect=mock_pipeline):
         image, _, _ = rasterizer.rasterization(camera, size, tile_size, 0, splats)
     return image.shape
 

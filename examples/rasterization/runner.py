@@ -81,6 +81,12 @@ def _to_gaussian_data(splats: dict, is_channel_first: bool = False) -> GaussianD
     else:
         features_dc = colors[:, :1, :].contiguous()
         features_sh = colors[:, 1:, :].contiguous()
+    # CBS extras (absent on 3dgs): `features_sh` carries the Vi SH coefficients
+    # and is always created N-first [N, K, 3]; the channel-first path skips the
+    # automatic N-first conversion in `rasterize`, so normalise it here.
+    view_features = splats.get("features_sh", None)
+    if view_features is not None and is_channel_first:
+        view_features = view_features.permute(1, 2, 0).contiguous()
     return GaussianData(
         means=splats["means"],
         quats=splats["quats"],
@@ -88,6 +94,9 @@ def _to_gaussian_data(splats: dict, is_channel_first: bool = False) -> GaussianD
         opacities=splats["opacities"],
         features_dc=features_dc,
         features_sh=features_sh,
+        view_features=view_features,
+        sigma=splats.get("sigma", None),
+        weight_background=splats.get("weight_background", None),
     )
 
 
@@ -252,8 +261,8 @@ class Runner:
 
     # ------------------------------------------------------------------
     # Backend hooks. The defaults below are the 3dgs behaviour (the code that
-    # used to live inline in __init__/train); `runner_cbs.RunnerCBS` overrides
-    # them for the cube-based-splatting backend.
+    # used to live inline in __init__/train); `cbs_style.runner.CBSRunner`
+    # overrides them for the cube-based-splatting backend.
     # ------------------------------------------------------------------
     def _build_rasterizer(self):
         return Rasterizer(self.cfg)
@@ -268,12 +277,17 @@ class Runner:
         return self.cfg.tile_size
 
     def _config_data(self, sh_degree: int, render_mode: str, bg_color=None) -> ConfigData:
+        # The CBS switches are ignored by the 3dgs pipeline, so they are filled
+        # from the config unconditionally and no backend override is needed.
         return ConfigData(
             sh_degree=sh_degree,
             tile_size=self._tile_size(),
             channel_first=self.cfg.is_channel_first,
             render_mode=render_mode,
-            bg_color=bg_color
+            bg_color=bg_color,
+            render_backend=self.cfg.render_backend,
+            if_depth_correct=self.cfg.if_depth_correct,
+            use_weight_loss=self.cfg.use_weight_loss,
         )
 
     def _init_strategy(self):
@@ -299,9 +313,9 @@ class Runner:
         """Backend-specific extra losses; must return the updated loss.
 
         The 3dgs pipeline has none. The CBS Vi weight supervision lives in
-        `runner_cbs.RunnerCBS._extra_loss`; its gradient reaches the Gaussians
-        only when `cube_based_splatting(use_weight_loss=True)` adds `v_weight`
-        to the per-pixel weight gradient in the backward kernel.
+        `cbs_style.runner.CBSRunner._extra_loss`; its gradient reaches the
+        Gaussians only when `cube_based_splatting(use_weight_loss=True)` adds
+        `v_weight` to the per-pixel weight gradient in the backward kernel.
         """
         return loss
 

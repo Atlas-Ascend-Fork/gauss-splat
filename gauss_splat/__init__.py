@@ -25,9 +25,9 @@ __all__ = [
     "fused_ssim",
         "fused_adam_multi_lr_step_batch",
     "NpuFusedAdamMultiLrOptimizer",
-    # CBS (cube-based splatting) APIs, A5/arch35 only.
+    # CBS (cube-based splatting) APIs, A5/arch35 only. Rendering goes through the
+    # single `Rasterizer` with ConfigData.render_backend="cbs".
     "has_cbs_support",
-    "RasterizerCBS",
     "cube_based_splatting",
     "fused_weight_loss",
     "get_batch_render_schedule_cpp",
@@ -63,7 +63,6 @@ from .ops.cube_based_splatting import cube_based_splatting
 from .ops.fused_weight_loss import fused_weight_loss
 from .ops.get_batch_render_schedule import get_batch_render_schedule_cpp
 from .ops.get_row_render_schedule import get_row_render_schedule_cpp
-from .ops.rendering_cbs import RasterizerCBS
 
 
 def has_cbs_support() -> bool:

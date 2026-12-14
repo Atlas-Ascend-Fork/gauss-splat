@@ -70,7 +70,7 @@ python train.py --data_dir data/360_v2/garden --result_dir results/garden --is-c
 
 ### CBS（cube-based splatting）后端
 
-`--render-backend cbs` 切换到 CBS 渲染后端（**仅 A5**，非 A5 的 whl 启动时直接报错）。CBS 固定使用 `tile_size=16`、初始不透明度 1.0，渲染链为 SH（含视角相关 Vi）→ projection/culling → `cube_based_splatting`；训练流程（数据、loss、优化器、ckpt、评估）与 3dgs 共用，差异集中在 `rasterization/runner_cbs.py`。
+`--render-backend cbs` 切换到 CBS 渲染后端（**仅 A5**，非 A5 的 whl 启动时直接报错）。CBS 固定使用 `tile_size=16`、初始不透明度 1.0，渲染链为 SH（含视角相关 Vi）→ projection/culling → `cube_based_splatting`；对外渲染接口只有一个 `gauss_splat.Rasterizer`，由 `ConfigData.render_backend` 在内部选择 `_rasterization_cbs` / `_rasterization_3dgs` 分支。训练流程（数据、loss、优化器、ckpt、评估）与 3dgs 共用，CBS 专属的 config / 稠密化策略 / 训练钩子集中在 `cbs_style/` 包（与 `fastgs_style/` 同构）。
 
 ```bash
 python train.py --render-backend cbs --data_dir data/360_v2/garden --result_dir results/garden_cbs
@@ -140,7 +140,7 @@ python train.py --data_dir /path/to/newplant9 --data_factor 1 \
 - `[DENSIFY]`：每个 rank 在每个 densify refine 步骤打印一次，`added=dup+split`（split 为净增 1），`removed=prune+capped`，`net=after-before`。
 - `cap(...)`：本步 clone 复制数、split 数、常规裁剪数（不透明度/屏幕半径/尺度）和被硬上限裁掉的点数。
 
-`train_all.sh` 用于按脚本中的场景列表批量训练（`bash train_all.sh [3dgs|cbs]`）。`rasterization/config.py` 定义训练配置，`rasterization/runner.py` 驱动 3dgs 训练与评估，`rasterization/runner_cbs.py` 以同一流程驱动 CBS 后端。
+`train_all.sh` 用于按脚本中的场景列表批量训练（`bash train_all.sh [3dgs|cbs]`）。`rasterization/config.py` 定义训练配置，`rasterization/runner.py` 驱动 3dgs 训练与评估，`cbs_style/`（config / strategy / runner）以同一流程驱动 CBS 后端。
 
 ## 引用
 

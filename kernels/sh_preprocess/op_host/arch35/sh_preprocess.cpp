@@ -32,7 +32,12 @@ static ge::graphStatus TilingForShPreprocess(gert::TilingContext *context)
 
     auto meansShape = context->GetInputShape(MEANS_PTR_IDX);
     if (meansShape == nullptr) return ge::GRAPH_FAILED;
-    int64_t gaussianNum = meansShape->GetStorageShape().GetDim(MEANS_N_DIM);
+    const gert::Shape &meansStorageShape = meansShape->GetStorageShape();
+    if (meansStorageShape.GetDimNum() != MEANS_N_DIM + 1U ||
+        meansStorageShape.GetDim(0) != static_cast<int64_t>(AXIS_NUM)) {
+        return ge::GRAPH_FAILED;
+    }
+    int64_t gaussianNum = meansStorageShape.GetDim(MEANS_N_DIM);
 
     auto platform = context->GetPlatformInfo();
     if (platform == nullptr) return ge::GRAPH_FAILED;
@@ -66,6 +71,7 @@ static ge::graphStatus TilingForShPreprocess(gert::TilingContext *context)
     context->SetTilingKey(1);
 
     size_t *ws = context->GetWorkspaceSizes(1);
+    if (ws == nullptr) return ge::GRAPH_FAILED;
     ws[0] = plat.GetLibApiWorkSpaceSize();
 
     return ge::GRAPH_SUCCESS;
@@ -79,10 +85,14 @@ static ge::graphStatus InferShape(gert::InferShapeContext *context)
 
     const gert::Shape *meansShape = context->GetInputShape(MEANS_PTR_IDX);
     if (meansShape == nullptr) return ge::GRAPH_FAILED;
-
+    if (meansShape->GetDimNum() != MEANS_N_DIM + 1U ||
+        meansShape->GetDim(0) != static_cast<int64_t>(AXIS_NUM)) {
+        return ge::GRAPH_FAILED;
+    }
     uint32_t N = meansShape->GetDim(MEANS_N_DIM);
 
     gert::Shape *raysdShape = context->GetOutputShape(RAYSD_OUT_IDX);
+    if (raysdShape == nullptr) return ge::GRAPH_FAILED;
     raysdShape->SetDimNum(3);
     raysdShape->SetDim(0, 1);
     raysdShape->SetDim(1, AXIS_NUM);

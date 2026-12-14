@@ -205,10 +205,3 @@ class Arch35Config(Config):
     use_random_bg: bool = True
     # eval 固定灰度背景值（use_random_bg 开启时生效）。
     random_bg_eval_value: float = 0.5
-
-
-    def check_sanity(self):
-        if self.use_mask and self.batch_size != 1:
-            # 逐图 mask 缺失时不会写入 "mask" key，默认 collate 在 batch>1 时
-            # 会因 key 不一致报错；当前限制为 batch_size=1。
-            raise RuntimeError("--use-mask currently requires --batch-size 1")

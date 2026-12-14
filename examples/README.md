@@ -89,7 +89,7 @@ python train.py --data_dir /path/to/newplant9 --data_factor 1 \
 
 - mask 文件按图片文件名去扩展名匹配：`<data_dir>/<mask_dir>/<image_stem>.<mask_ext>`；缺失 mask 的图训练时按普通图处理、评估时跳过。
 - 建议使用 mask 时同时开启随机背景（`--use-random-bg`，默认开启；GT 与渲染使用同一颜色）；颜色/SSIM 只在前景计算，并对 `alpha` 加监督（`--mask-alpha-lambda`）。代码不做强制，由调用方决定。
-- mask 监督目前要求 `--batch-size 1`（部分图缺 mask 时默认 collate 无法处理）。
+- mask 监督支持任意 `--batch-size`；若一个 batch 内部分图缺 mask，则该 batch 整体按无 mask 处理（避免 collate key 不一致与口径混杂）。
 - 评估只统计带 mask 的图，背景固定为 `--random-bg-eval-value`（默认 0.5 灰），额外输出 `PSNR_mask`、`mask_iou`、`mask_dice`（三者统一使用 GT mask）。
 - A5 `clip_lastids` 下渲染会返回逐像素 `alpha`（`alpha = 1 - T_K`），反向可接收 `∂L/∂alpha`；默认 `--no-use-mask` 路径与原流程一致。
 

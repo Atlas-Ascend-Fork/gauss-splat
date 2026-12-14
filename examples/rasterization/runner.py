@@ -73,6 +73,22 @@ def _psnr_masked(pred, gt, mask):
     return (10.0 * torch.log10(1.0 / (mse + 1e-9))).mean()
 
 
+def _collate_with_mask(batch):
+    """Collate a training batch that may mix samples with/without a per-image mask.
+
+    只有在全部样本都带 mask 时才把 ``mask`` 拼成 batch；部分缺失或全缺失时
+    整个 batch 按无 mask 处理。这样既能支持任意 batch_size，又避免默认
+    collate 因 key 不一致报错，并保证整批 bg/alpha 口径一致。
+    """
+    from torch.utils.data._utils.collate import default_collate
+    has_mask = [("mask" in sample) for sample in batch]
+    keys = [k for k in batch[0].keys() if k != "mask"]
+    out = {k: default_collate([sample[k] for sample in batch]) for k in keys}
+    if all(has_mask):
+        out["mask"] = default_collate([sample["mask"] for sample in batch])
+    return out
+
+
 def _to_gaussian_data(splats: dict, is_channel_first: bool = False) -> GaussianData:
     colors = splats["sh"]
     if is_channel_first:
@@ -282,6 +298,7 @@ class Runner:
             num_workers=4,
             persistent_workers=True,
             pin_memory=True,
+            collate_fn=_collate_with_mask,
         )
         trainloader_iter = iter(trainloader)
 
@@ -676,6 +693,7 @@ class Runner:
             num_workers=4,
             persistent_workers=True,
             pin_memory=True,
+            collate_fn=_collate_with_mask,
         )
         trainloader_iter = iter(trainloader)
         for step in range(num_steps):
@@ -718,6 +736,7 @@ class Runner:
             num_workers=4,
             persistent_workers=True,
             pin_memory=True,
+            collate_fn=_collate_with_mask,
         )
         trainloader_iter = iter(trainloader)
         for step in range(num_steps):

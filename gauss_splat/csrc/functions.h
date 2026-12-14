@@ -99,4 +99,10 @@ void fused_adam_multi_lr(std::vector<at::Tensor>& params, std::vector<at::Tensor
            std::vector<at::Tensor>& exp_avgs, std::vector<at::Tensor>& exp_avg_sqs,
            std::vector<double>& lrs, double beta1, double beta2, double eps, double weight_decay, int64_t step);
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+densify_split(at::Tensor &means, at::Tensor &quats, at::Tensor &raw_scales, at::Tensor &raw_opacity,
+    at::Tensor &scales, at::Tensor &opacity, at::Tensor &dc, at::Tensor &sh, at::Tensor &features_do,
+    at::Tensor &ro, at::Tensor &clone_mask, at::Tensor &split_mask, at::Tensor &noise, int64_t clones,
+    int64_t splits, int64_t long_axis, int64_t edc);
+
 #endif // CSRC_FUNCTIONS_H_

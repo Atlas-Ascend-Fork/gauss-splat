@@ -36,6 +36,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("color_exposure_fwd", &color_exposure_fwd);
     m.def("color_exposure_bwd", &color_exposure_bwd);
     m.def("fused_adam_multi_lr", &fused_adam_multi_lr);
+    m.def("densify_split", &densify_split);
 #else
     m.def("calc_render_fwd_double_clip_gsids", &calc_render_fwd_double_clip_gsids);
     m.def("calc_render_bwd_var_clip_gsids", &calc_render_bwd_var_clip_gsids);

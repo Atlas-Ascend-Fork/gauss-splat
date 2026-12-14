@@ -22,6 +22,7 @@ set(ASCEND_OPS
     spherical_harmonics_bwd
     spherical_harmonics_forward
     fused_adam_multi_lr
+    densify_split
 )
 
 set(ASCEND_HOST_SRC "")

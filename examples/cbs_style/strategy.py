@@ -109,8 +109,11 @@ class CBSADCStrategy:
     # ------------------------------------------------------------------
     def step_pre_backward(self, params, optimizers, state, step, info):
         assert self.key_for_gradient in info, "means2d is required but missing."
-        if self.refine_start_iter < step < self.refine_stop_iter:
-            info[self.key_for_gradient].retain_grad()
+        # Retain every step (like ADCStrategy): outside the refine window the grad
+        # is unused, but `CBSRunner._strategy_info` must still see a non-None
+        # grad — otherwise `Runner.train` falls through to the 3dgs generic
+        # densify branch and crashes on the CBS means2d (grad None).
+        info[self.key_for_gradient].retain_grad()
 
     def step_post_backward(self, params, optimizers, state, step, info):
         if not self.refine_start_iter < step < self.refine_stop_iter:

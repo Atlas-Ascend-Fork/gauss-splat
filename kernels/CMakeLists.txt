@@ -22,6 +22,7 @@ set(ASCEND_OPS
     spherical_harmonics_bwd
     spherical_harmonics_forward
     fused_adam_multi_lr
+    densify_split
     # CBS operators (A5/arch35 only; skipped automatically on A2/A3 builds
     # because the arch22 source directories do not exist).
     cube_based_splatting_cube

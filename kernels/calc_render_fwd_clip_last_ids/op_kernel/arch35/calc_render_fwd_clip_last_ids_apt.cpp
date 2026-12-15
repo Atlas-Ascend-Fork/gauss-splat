@@ -17,17 +17,8 @@
 // DESIGN-BRANCH-0.md §3–§5；单分支 tilingKey=0 simt-universal，kernel 模板
 // 无参、binary 实例数 = 1）。
 //
-// 执行流：核间跨核步进分区（loopProcess，Task 30 golden 覆盖语义）→ 逐 tile
-// 阶段化流水线（Process）→ 批循环 VF_CALL FwdSimtCompute（1024 线程 × 1 像素/
-// 线程，像素数学全在 VF，fwd_simt_vf.h）→ 批尾 tile-done 判定（P4）→ 批循环后
-// FwdBgCompose（每 tile 一次，bg_color 特性）→ 五路写回。
-// 单 buffer UB 布局 60640B ≤ 可用 UB 120KB（ubSize − DCACHE_RESERVED，T4；
-// 背景色复用原 Exp 保留位，UB 零增长）；
-// 6 类 HardEvent 各 1 对组织 MTE2/V/MTE3/S 四流水数据依赖（T6，禁 PipeBarrier）。
-//
-// 输入 4 路（gs [NGauss,10] fp32 / tileCoords [TileNum,2,1024] fp32 /
-// offsets 三段布局 int64 / gsIds [TotalGauss] int64）→ 输出 5 路（color
-// [3,TileNum,1024] / depth / lastCumsum / error fp32 + lastIds int32）。
+// 每个核依次处理分配到的 tile。每批调用一次 VF，由线程协同载入高斯并逐像素混色。
+// 批循环结束后合成可选背景、计算 alpha 并写回六路输出。
 // workspace = 0（无跨核交换，核间 tile 分区互斥）。
 // =============================================================================
 
@@ -38,12 +29,12 @@ using namespace AscendC;
 // 单 buffer UB 布局总字节数（DESIGN-BRANCH-0.md §4 逐段字节账合计；
 // InitBuffer 按 120KB 全额申请，本常量仅作容量校验口径）。
 // bg_color 特性复用既有 4KB Exp 保留位（36864B）存放背景色；alpha 追加 4KB。
-constexpr uint32_t UB_LAYOUT_BYTES = 64736;
+constexpr uint32_t UB_LAYOUT_BYTES = 62688;
 
 // =============================================================================
 // CalcRenderFwdClipLastidsKernel — SIMD 侧编排类（单 buffer，无 ping-pong；像素级
 // 数学全部下沉 VF 线程体 fwd_simt_vf.h，编排类只做「阶段化流水线 + 批循环 +
-// VF 启动 + 批尾判定 + 五路写回」；Kernel.md §2 类声明逐成员对齐）
+// VF 启动 + 批尾判定 + 六路写回」；Kernel.md §2 类声明逐成员对齐）
 // =============================================================================
 class CalcRenderFwdClipLastidsKernel {
 public:
@@ -69,7 +60,7 @@ private:
     int64_t vecNum_;            // AIV 核数（以 TilingData.blockDim 为准，T7）
     int64_t nPixel_;            // 断言/兜底校验用（== N_PIXEL_FIXED 1024，T9）
     int64_t tileNum_;           // offsets 三段布局段界推导
-    int64_t nGauss_;            // gsIds 值域上界（仅校验用，不做运行时 gsIds 校验）
+    int64_t nGauss_;            // 高斯表有效行数，供 VF 检查 ID
     int64_t nIds_;              // gsIds 长度 = TilingData.totalGauss（Task 30：段界防御
                                 // 裁剪上界，对齐 golden.py:74-76 clip(segStart/segEnd,0,nIds)）
     int64_t calPixel_;          // 实际计算像素数 = min(nPixel_, MAX_TILE_SIZE*MAX_TILE_SIZE) = 1024
@@ -79,10 +70,10 @@ private:
     TEventID mte3Mte2Id_;      // 单 buffer 跨 tile 串行点（上一 tile 写回 → 本 tile 载入）
     TEventID mte2VId_;         // MTE2 → V（数据搬运 → VF 计算）
     TEventID vMte3Id_;         // V → MTE3（VF 计算/清零 → 写回）
-    TEventID mte2SId_;         // MTE2 → S（gsIds 段载入 → Scalar 读）
+    TEventID mte2SId_;         // MTE2 → S（背景色载入 → Scalar 读）
     TEventID vSId_;            // V → S（VF 写 tileDone → Scalar 读）
     TEventID sVId_;            // S → V（Scalar 写参数/复位 → VF 读）
-    // ===== GM 绑定（4 输入 + 5 输出；color 按 R/G/B 三平面基地址拆分）=====
+    // ===== GM 绑定（4 个必选输入、可选背景色和 6 个输出；color 按 R/G/B 三平面基地址拆分）=====
     GlobalTensor<float> gsGm_;            // [NGauss, 10]
     GlobalTensor<float> tileCoordsGm_;    // [TileNum, 2, 1024]
     GlobalTensor<int64_t> coreOffsetsGm_; // offsets 第 1 段：[0, vecNum) 各核累积调度 tile 数量
@@ -111,10 +102,9 @@ private:
     LocalTensor<int32_t> lastIds_;        // 逐像素最后贡献高斯全局索引
     LocalTensor<float> alpha_;            // 逐像素 alpha = 1 - T_K（批循环后按 tile 计算一次）
     LocalTensor<uint8_t> doneMaskUb_;     // per-pixel done（跨 VF 调用持久化）
-    LocalTensor<int64_t> scalarParamsUb_; // 5×int64：prevOffset/currOffset/nPixel/calPixel/batchSize
+    LocalTensor<int64_t> scalarParamsUb_; // 5×int64：本批起点/tile 终点/首批标志/calPixel/batchSize
     LocalTensor<float> bgColorUb_;        // [3] 背景色（复用原 Exp 保留位，4KB 槽，32B 对齐）
     LocalTensor<float> gsAttrBatchUb_;    // 256 高斯 × 16 float 协同载入区（T12）
-    LocalTensor<int64_t> gsIdsBatchUb_;   // 256×int64 批量 gsIds
     LocalTensor<uint8_t> tileDoneUb_;     // tile-done 标志：SIMT VF 写、SIMD Scalar 读
     LocalTensor<int32_t> warpReduceUb_;   // 32 warp × int32 归约暂存
     // ===== 背景色特性状态 =====
@@ -171,7 +161,7 @@ CalcRenderFwdClipLastidsKernel::Init(GM_ADDR gs, GM_ADDR tileCoords, GM_ADDR off
     scheduleGm_   = coreOffsetsGm_[vecNum_];                       // 第 2 段（tile 调度序）
     tileOffsetsGm_= scheduleGm_[tileNum_];                         // 第 3 段（累计高斯偏移 end[k]）
 
-    // ===== GM 绑定：5 输出（color 按三平面基地址拆分，与基线一致）=====
+    // ===== GM 绑定：6 输出（color 按三平面基地址拆分，与基线一致）=====
     colorRGm_.SetGlobalBuffer((__gm__ float *)color, tileNum_ * nPixel_);  // R 平面 [0, TileNum*1024)
     colorGGm_ = colorRGm_[tileNum_ * nPixel_];                             // G 平面
     colorBGm_ = colorGGm_[tileNum_ * nPixel_];                             // B 平面
@@ -208,7 +198,7 @@ CalcRenderFwdClipLastidsKernel::Init(GM_ADDR gs, GM_ADDR tileCoords, GM_ADDR off
 // -----------------------------------------------------------------------------
 // UbBuffInit — 单 buffer UB 布局（Kernel.md §4 / DESIGN-BRANCH-0.md §4 逐段字节账）：
 // TBuf VECCALC 一次性 120KB（= ubSize 248KB − DCache 预留 128KB；容量校验在入口
-// 按 TilingData.ubSize 完成），16 区段平面布局合计 60640B，各段基址 32B 对齐
+// 按 TilingData.ubSize 完成），各区段合计 62688B，各段基址 32B 对齐
 // （scalarParamsUb_ 取 64B 槽：40B 有效 + 24B padding，保证 gsAttrBatchUb_ 32B
 // 基址——API.md §3 回改 F1；warpReduceUb_ 紧邻 tileDoneUb_ 32B 槽之后，与 VF 内
 // tileSync[32] 联合区段一致）。
@@ -232,11 +222,12 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::UbBuffInit(TPipe* pipe)
     doneMaskUb_    = ub[40960].ReinterpretCast<uint8_t>();// 40960B，1KB：uint8×1024 per-pixel done
     scalarParamsUb_ = ub[41984].ReinterpretCast<int64_t>();// 41984B，64B 槽：5×int64(40B) + 24B padding
     gsAttrBatchUb_ = ub[42048].ReinterpretCast<float>();  // 42048B，16KB：256 高斯 × 16 float
-    gsIdsBatchUb_  = ub[58432].ReinterpretCast<int64_t>(); // 58432B，2KB：256×int64
-    tileDoneUb_    = ub[60480].ReinterpretCast<uint8_t>();// 60480B，32B 槽（1 有效）：tile-done 标志
-    warpReduceUb_  = ub[60512].ReinterpretCast<int32_t>();// 60512B，128B：32 warp × int32 归约暂存
-    alpha_ = ub[60640].ReinterpretCast<float>();          // 60640B，4KB：逐像素 alpha = 1 - T_K
-    // 合计 64736B ≈ 63.2KB ≤ 120KB 可用 UB（T4；alpha 追加 4KB，其余复用既有布局）
+    // VF 直接读取 GM 中的 ID，省去 256 × sizeof(int64_t) = 2048B 的 ID 缓冲区。
+    // 后三段按字节紧接属性区末尾（42048 + 256 × 16 × 4 = 58432），保持 warpReduce 位于 tileSync + 32。
+    tileDoneUb_    = ub[58432].ReinterpretCast<uint8_t>();// 58432B，32B 槽（1 有效）：tile-done 标志
+    warpReduceUb_  = ub[58464].ReinterpretCast<int32_t>();// 58464B，128B：32 warp × int32 归约暂存
+    alpha_ = ub[58592].ReinterpretCast<float>();          // 58592B，4KB：逐像素 alpha = 1 - T_K
+    // 合计 62688B ≈ 61.2KB ≤ 120KB 可用 UB（T4；alpha 追加 4KB，其余复用既有布局）
 }
 
 // -----------------------------------------------------------------------------
@@ -277,9 +268,9 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Finish()
 
 // -----------------------------------------------------------------------------
 // Process — 逐 tile 阶段化流水线（Kernel.md §5；SIMD 侧编排，像素数学在 VF）：
-//   阶段 0 段界与 tile 平面视图 → 阶段 1 载像素坐标（MTE2）→ 阶段 2 清零累加器
+//   阶段 0 段界与 tile 平面视图 → 阶段 1 载像素坐标（MTE2）→ 阶段 2 等待坐标就绪
 //   → 阶段 3 空 tile 快速路径（P1）→ 阶段 4 批循环（P2/P3，256 高斯/批；4a 批参数
-//   下发 / 4b 批式协同载入 / 4c VF_CALL / 4d tile-done 判定 P4）→ 阶段 5 五路写回。
+//   下发 / 4b～4c VF 内协同载入并混色 / 4d tile-done 判定 P4）→ 阶段 5 六路写回。
 // -----------------------------------------------------------------------------
 __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
 {
@@ -307,34 +298,36 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
     // ===== 阶段 1：载像素坐标（MTE2；上一 tile 写回完成后再启动，单 buffer 跨 tile
     //       串行点 §6——Wait 消费 Init 预置令牌（首 tile）或上一 tile CopyOut 末 Set）=====
     WaitFlag<HardEvent::MTE3_MTE2>(mte3Mte2Id_);
-    DataCopy(tileCoordX_, tileCoordsGm[0], calPixel_);           // X 平面 [:, 0, :]（4KB 定长，32B 倍数）
-    DataCopy(tileCoordY_, tileCoordsGm[nPixel_], calPixel_);     // Y 平面 [:, 1, :]
+    // 空 tile 只写初值或背景色，无需读取像素坐标。两条路径都要等上一 tile 写回完成。
+    if (currOffset > prevOffset) {
+        DataCopy(tileCoordX_, tileCoordsGm[0], calPixel_);           // X 平面 [:, 0, :]（4KB 定长，32B 倍数）
+        DataCopy(tileCoordY_, tileCoordsGm[nPixel_], calPixel_);     // Y 平面 [:, 1, :]
+    }
 
-    // ===== 阶段 2：清零累加器（空 tile 快速路径 P1 的零值来源，T9；跨批持久化、
-    //       tile 界复位，T4）=====
+    // ===== 阶段 2：等待坐标就绪。非空 tile 由首批线程直接初始化状态。=====
     SetFlag<HardEvent::MTE2_V>(mte2VId_);
     WaitFlag<HardEvent::MTE2_V>(mte2VId_);
-    Duplicate(pixOutR_, (float)0.0, (int32_t)calPixel_);
-    Duplicate(pixOutG_, (float)0.0, (int32_t)calPixel_);
-    Duplicate(pixOutB_, (float)0.0, (int32_t)calPixel_);
-    Duplicate(pixOutD_, (float)0.0, (int32_t)calPixel_);
-#if GS_FWD_TRANS_MUL
-    Duplicate(lastCumsum_, (float)1.0, (int32_t)calPixel_);   // 乘性透射率：trans 初始 = 1
-#else
-    Duplicate(lastCumsum_, (float)0.0, (int32_t)calPixel_);
-#endif
-    Duplicate(error_, (float)0.0, (int32_t)calPixel_);
-    Duplicate(lastIds_, (int32_t)0, (int32_t)calPixel_);         // 无贡献像素为 0（Interface.md）
-    Duplicate(alpha_, (float)0.0, (int32_t)calPixel_);           // 空 tile alpha == 0（T_K = 1）
-    Duplicate(doneMaskUb_, (uint8_t)0, (int32_t)calPixel_);      // per-pixel done 复位（批界不复位）
-
-    // ===== 阶段 3：空 tile 快速路径（P1）——不进高斯循环，直接写回全零
+    // ===== 阶段 3：空 tile 快速路径（P1）——初始化输出，按需填入背景色后写回
     //       （Task 30：判据从 prevOffset == currOffset 放宽为 segLen ≤ 0，即
     //       currOffset ≤ prevOffset——对齐 golden segLen = max(segEnd−segStart, 0)，
     //       合同外非单调 end 的倒挂段亦为空 tile）=====
     if (currOffset <= prevOffset) {
+        Duplicate(pixOutR_, (float)0.0, (int32_t)calPixel_);
+        Duplicate(pixOutG_, (float)0.0, (int32_t)calPixel_);
+        Duplicate(pixOutB_, (float)0.0, (int32_t)calPixel_);
+        Duplicate(pixOutD_, (float)0.0, (int32_t)calPixel_);
+#if GS_FWD_TRANS_MUL
+        Duplicate(lastCumsum_, (float)1.0, (int32_t)calPixel_);   // 乘性透射率：trans 初始 = 1
+#else
+        Duplicate(lastCumsum_, (float)0.0, (int32_t)calPixel_);
+#endif
+        Duplicate(error_, (float)0.0, (int32_t)calPixel_);
+        Duplicate(lastIds_, (int32_t)0, (int32_t)calPixel_);         // 无贡献像素为 0（Interface.md）
+        Duplicate(alpha_, (float)0.0, (int32_t)calPixel_);           // 空 tile alpha == 0（T_K = 1）
+        Duplicate(doneMaskUb_, (uint8_t)0, (int32_t)calPixel_);      // per-pixel done 复位（批界不复位）
+
         // bg_color：空 tile 无高斯贡献（T_K = 1），输出颜色即背景色本身。
-        // 背景分量为 -0.0 时归一为 +0.0，保证与关位（阶段 2 写 +0.0）逐位一致。
+        // 背景分量为 -0.0 时归一为 +0.0，保证与关闭背景时的零值逐位一致。
         if (useBgColor_ != 0) {
             // -0.0 + 0.0 = +0.0（IEEE，非 fast-math 下不被折叠），无分支归一
             Duplicate(pixOutR_, bgR_ + 0.0f, (int32_t)calPixel_);
@@ -360,67 +353,12 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
         //     batchStart+t（同为排序位置）判界，二者必须同系。
         scalarParamsUb_.SetValue(0, i);
         scalarParamsUb_.SetValue(1, currOffset);
-        scalarParamsUb_.SetValue(2, nPixel_);
+        scalarParamsUb_.SetValue(2, i == prevOffset);
         scalarParamsUb_.SetValue(3, calPixel_);
         scalarParamsUb_.SetValue(4, batchSize);
-        // 4b. 批式协同载入 gsIds 段 + gs 属性段（T12：消除 VF 线程对 GM 的随机读，§7）；
-        //     gsIds 批段走 DataCopyPad（Ext 参数）：批尾 batchSize×8B 非 32B 倍数时由
-        //     Pad 自动处理（API.md §3 回改 F2），VF 只读 [0, batchSize) 无害
-        DataCopyExtParams gsIdsCopyParams{1, static_cast<uint32_t>(batchSize * sizeof(int64_t)), 0, 0, 0};
-        DataCopyPadExtParams<int64_t> gsIdsPadParams{false, 0, 0, 0};
-        DataCopyPad(gsIdsBatchUb_, gsIdsGm_[i], gsIdsCopyParams, gsIdsPadParams);  // MTE2：连续 int64 段
-        SetFlag<HardEvent::MTE2_S>(mte2SId_);
-        WaitFlag<HardEvent::MTE2_S>(mte2SId_);       // MTE2 → S：gsIds 段可被 Scalar 读
-        for (int64_t b = 0; b < batchSize; b++) {    // Scalar 逐高斯发属性段搬运
-            const int64_t gsId = gsIdsBatchUb_.GetValue((uint32_t)b);
-            // Task 30：gid 域防御对齐 golden.py:98-99 gsPad[clip(gid, 0, nGauss)]——
-            // lastIds 记原始 gsId（VF 侧 gsIdsBatch 直读，含越界原值），属性行按
-            // 裁剪值取：gid ∈ [0, nGauss) → 行 gid；gid < 0 且 nGauss > 0 → 行 0
-            // （clip 下界）；其余（gid ≥ nGauss，含 nGauss = 0 全体与 gid < 0 且
-            // nGauss = 0——clip 至 pad 槽位 nGauss）→ pad 零行：本槽位 Duplicate
-            // 清零、不读 GM（零行 opacity = 0 ⇒ alpha = 0 < 1/255，VF clip-2 微
-            // 贡献跳过、零状态更新，与 golden gsPad[nGauss] 零行语义逐位一致）
-            int64_t attrRow = gsId;
-            if (gsId < 0) {
-                attrRow = (nGauss_ > 0) ? 0 : -1;
-            } else if (gsId >= nGauss_) {
-                attrRow = -1;
-            }
-            if (attrRow < 0) {
-                // pad 零行（16 float 槽全清零；V 流水指令，发射序先于本批 VF 体）
-                Duplicate(gsAttrBatchUb_[(uint32_t)(b * GS_ATTR_STRIDE)],
-                          (float)0.0, (int32_t)GS_ATTR_STRIDE);
-            } else {
-                const int64_t attrRowOffset = attrRow * (int64_t)NUM_GS_ATTRIBUTES;
-                if (attrRow + 1 == nGauss_) {
-                    // gs 末行仅 40B（10 float）有效：64B 定长段会越读 gs 张量末尾 24B
-                    // （真实读越界，oom 插桩按分配边界校验 addr+blockLen 检出 → trap 286；
-                    // 越读值仅落入 VF 不读的 [10,16) padding 列，数值无影响）。末行走
-                    // DataCopyPad 40B（非 32B 倍数由 Pad 处理，与上 gsIds 批段同款，
-                    // API.md §3 F2），addr+40B 恰等于 gs 末尾、界内通过
-                    DataCopyExtParams attrTailCopyParams{
-                        1, static_cast<uint32_t>(NUM_GS_ATTRIBUTES * sizeof(float)), 0, 0, 0};
-                    DataCopyPadExtParams<float> attrTailPadParams{false, 0, 0, 0};
-                    DataCopyPad(gsAttrBatchUb_[(uint32_t)(b * GS_ATTR_STRIDE)],
-                                gsGm_[attrRowOffset], attrTailCopyParams, attrTailPadParams);
-                } else {
-                    DataCopy(gsAttrBatchUb_[(uint32_t)(b * GS_ATTR_STRIDE)],
-                             gsGm_[attrRowOffset], (int64_t)MIN_DATACOPY_LEN);  // 64B 定长对齐段
-                }
-            }
-        }
-        // 4c. VF 启动（批区/坐标全部 MTE2 写完成 + S 写可见后发射，§6）：
-        //     1024 线程 × 1 像素/线程（§9.1/§9.2/§9.3）。asc_vf_call<F>(dim3, args...)
-        //     为 arch35 SIMT 启动 API（simt_api/common_functions.h，与
-        //     AscendC::Simt::VF_CALL 同体：两者均为 cce::async_invoke<funcPtr> 的
-        //     薄包装、函数体逐行一致），此处按一致性门控（ops-impl-review
-        //     vf_reachability_check）认可的 SIMT VF 调用拼写发射
-        SetFlag<HardEvent::MTE2_V>(mte2VId_);
-        WaitFlag<HardEvent::MTE2_V>(mte2VId_);
+        // 4b～4c. 参数写入完成后启动 VF，由线程直接读取高斯 ID 和属性。
         SetFlag<HardEvent::S_V>(sVId_);
         WaitFlag<HardEvent::S_V>(sVId_);
-        // 14 个 UB 区段 __ubuf__ 指针（T5，LocalTensor → GetPhyAddr 转换；tileSync =
-        // tile-done/warp 归约联合区段，warpReduceUb_ 紧邻 tileDoneUb_ 32B 槽之后）
         __ubuf__ float*    tileCoordXPtr   = (__ubuf__ float*)tileCoordX_.GetPhyAddr();
         __ubuf__ float*    tileCoordYPtr   = (__ubuf__ float*)tileCoordY_.GetPhyAddr();
         __ubuf__ float*    pixOutRPtr      = (__ubuf__ float*)pixOutR_.GetPhyAddr();
@@ -433,12 +371,11 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
         __ubuf__ uint8_t*  doneMaskPtr     = (__ubuf__ uint8_t*)doneMaskUb_.GetPhyAddr();
         __ubuf__ int64_t*  scalarParamsPtr = (__ubuf__ int64_t*)scalarParamsUb_.GetPhyAddr();
         __ubuf__ float*    gsAttrBatchPtr  = (__ubuf__ float*)gsAttrBatchUb_.GetPhyAddr();
-        __ubuf__ int64_t*  gsIdsBatchPtr   = (__ubuf__ int64_t*)gsIdsBatchUb_.GetPhyAddr();
         __ubuf__ uint8_t*  tileSyncPtr     = (__ubuf__ uint8_t*)tileDoneUb_.GetPhyAddr();
         asc_vf_call<FwdSimtCompute>(AscendC::Simt::Dim3(THREAD_NUM),
             tileCoordXPtr, tileCoordYPtr, pixOutRPtr, pixOutGPtr, pixOutBPtr, pixOutDPtr,
             lastCumsumPtr, errorPtr, lastIdsPtr, doneMaskPtr, scalarParamsPtr,
-            gsAttrBatchPtr, gsIdsBatchPtr, tileSyncPtr);
+            gsAttrBatchPtr, gsGm_.GetPhyAddr(), gsIdsGm_.GetPhyAddr(), nGauss_, tileSyncPtr);
         // V → S：Scalar 等 VF 完成（下一批 4a 覆写 scalarParams / 4d 读 tileDone 的前置）
         SetFlag<HardEvent::V_S>(vSId_);
         WaitFlag<HardEvent::V_S>(vSId_);
@@ -477,7 +414,7 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
     // error = np.zeros(...)，精确算术下补偿项恒零；golden.py:133 逐像素与 0 比对，
     // stat_rel_err 对零 golden 的有效容差仅 ~1e-10，fp32 残差不可暴露）。error_ 区段
     // 在批循环内承载 Kahan 补偿跨批状态（T4 批界不重置，VF 末尾写回、下批首读），
-    // tile 计算完成后状态不再消费（下一 tile 阶段 2 全量复位），写回前清零输出
+    // tile 计算完成后状态不再消费，写回前清零输出
     Duplicate(error_, (float)0.0, (int32_t)calPixel_);
     SetFlag<HardEvent::V_MTE3>(vMte3Id_);
     WaitFlag<HardEvent::V_MTE3>(vMte3Id_);
@@ -486,7 +423,7 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
 }
 
 // -----------------------------------------------------------------------------
-// CopyOutTile — 五路 7 段定长写回（Kernel.md §8；每 tile 一次，V_MTE3 事件后）：
+// CopyOutTile — 六路 8 段定长写回（Kernel.md §8；每 tile 一次，V_MTE3 事件后）：
 // 恒单路径 dense（各 1024 元素 = 4KB，32B 倍数），无条件全量覆写（空 tile P1 全零行、
 // tile 早停 P4 不跳过写回）；末尾 SetFlag<MTE3_MTE2> 为跨 tile 串行点补充令牌
 // （写回完成才允许下一 tile 覆写单 buffer，§6）。

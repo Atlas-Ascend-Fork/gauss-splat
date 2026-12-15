@@ -130,38 +130,11 @@ at::Tensor get_row_render_schedule(const at::Tensor &nums_tensor, int num_cores,
 
 at::Tensor get_batch_render_schedule(const at::Tensor &nums_tensor, int num_bins);
 
-std::tuple<
-    at::Tensor,
-    at::Tensor,
-    at::Tensor,
-    at::Tensor,
-    at::Tensor,
-    at::Tensor,
-    at::Tensor,
-    at::Tensor>
-densify_split(
-    at::Tensor& means,
-    at::Tensor& quats,
-    at::Tensor& raw_scales,
-    at::Tensor& raw_opacity,
-
-    at::Tensor& scales,
-    at::Tensor& opacity,
-
-    at::Tensor& dc,
-    at::Tensor& sh,
-    at::Tensor& features_do,
-    at::Tensor& ro,
-
-    at::Tensor& clone_mask,
-    at::Tensor& split_mask,
-    at::Tensor& noise,
-
-    int32_t clones,
-    int32_t splits,
-    int32_t long_axis,
-    int32_t edc
-);
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+densify_split(at::Tensor &means, at::Tensor &quats, at::Tensor &raw_scales, at::Tensor &raw_opacity,
+    at::Tensor &scales, at::Tensor &opacity, at::Tensor &dc, at::Tensor &sh, at::Tensor &features_do,
+    at::Tensor &ro, at::Tensor &clone_mask, at::Tensor &split_mask, at::Tensor &noise, int64_t clones,
+    int64_t splits, int64_t long_axis, int64_t edc);
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> weight_loss_fwd(
     at::Tensor& depth,

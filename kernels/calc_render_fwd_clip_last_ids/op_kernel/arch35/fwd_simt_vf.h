@@ -25,7 +25,7 @@
 // - 背景色 VF 函数 FwdBgCompose：每 tile 一次（批循环结束后），执行
 //   color += exp(lastCumsum)·bg；不得并入 FwdSimtCompute（每批一次会重复叠加）。
 // - VF 内辅助函数 TileDoneReduce：tile-done 两级 warp 归约（非 VF 入口，无
-//   __simt_vf__ 标记；由 FwdSimtCompute 末尾调用，全体 1024 线程参与）。
+//   __simt_vf__ 标记；非末批在 FwdSimtCompute 末尾调用，全体 1024 线程参与）。
 //
 // include 纪律（Kernel.md §9.1，T6：禁 PipeBarrier 模板实例化错误）：仅允许
 // kernel_operator.h + math_functions.h + device_warp_functions.h +
@@ -37,7 +37,7 @@
 
 #include "kernel_operator.h"
 #include "simt_api/math_functions.h"         // expf / logf（1-ulp 硬件 intrinsic）
-#include "simt_api/device_warp_functions.h"  // asc_any / asc_reduce_add(int32_t)
+#include "simt_api/device_warp_functions.h"  // 线程束投票和坐标归约
 #include "simt_api/device_sync_functions.h"  // asc_threadfence_block / asc_syncthreads
 
 // ===== SIMT 编译期常量（DevView.md「编译期常量与归属」）=====
@@ -47,11 +47,21 @@ constexpr uint32_t WARP_SIZE = 32;                  // warp lane 数
 constexpr uint32_t NUM_WARPS = THREAD_NUM / WARP_SIZE;  // 32 warp（1024/32）
 constexpr uint32_t N_PIXEL_FIXED = 1024;            // tile 像素数合同（T1；host 断言同值）
 constexpr uint32_t N_PIXEL_1D = 32;                 // tile 边长硬编码（基线 sqrt 改硬编码，T1）
+constexpr uint32_t WARP_COLS = 8;
+constexpr uint32_t WARP_ROWS = WARP_SIZE / WARP_COLS;
+constexpr uint32_t WARPS_PER_ROW = N_PIXEL_1D / WARP_COLS;
 constexpr uint32_t MAX_TILE_SIZE = 32;              // tile 边长上限（沿用基线）
 constexpr uint32_t NUM_GS_ATTRIBUTES = 10;          // gs 属性维
-constexpr uint32_t GS_ATTR_STRIDE = 16;             // 属性段 16 float（64B）对齐，前 10 列有效
-constexpr uint32_t MIN_DATACOPY_LEN = 16;           // 属性段 DataCopy 定长（同 GS_ATTR_STRIDE，沿用基线）
+constexpr uint32_t GS_ATTR_STRIDE = 16;             // 每行 16 个 float，前 10 列为输入属性
 constexpr uint32_t KERNEL_GS_PER_BATCH = 256;       // 每批高斯数（一次 VF_CALL / 一次协同载入，T12）
+// 满批 256 个高斯，每个分配 4 个相邻线程，正好用满 1024 个线程。每组先并行读前 4 对属性，
+// 再由组内第 0 个线程读最后一对。Ascend 950PR 上对比每个高斯用 1、2、4 个线程，
+// 4 线程在 58 个基础用例上的几何平均加速比最高。
+constexpr uint32_t GATHER_LANES = 4;
+static_assert(KERNEL_GS_PER_BATCH * GATHER_LANES <= THREAD_NUM);
+// LoadGaussianBatch 每次读 attr 和 attr + 1，只检查 attr 的上界。
+// 属性数必须为偶数，否则最后一对会读到下一行，处理末行时还会越过 gs 末尾。
+static_assert(NUM_GS_ATTRIBUTES % 2 == 0);
 constexpr uint32_t SCALAR_PARAMS_COUNT = 5;         // VF 批参数个数（int64）
 constexpr float ALPHA_CLIP = 0.999f;                // 公式 #2：α 上界裁剪（clip 1）
 constexpr float ALPHA_THRESHOLD = 1.0f / 255.0f;    // 公式 #3：微贡献跳过阈值（clip 2）
@@ -63,60 +73,187 @@ constexpr float PER_PIXEL_DONE_THRESHOLD = 1.0e-4f; // 公式 #4：per-pixel don
 #define GS_FWD_TRANS_MUL 0
 #endif
 
-// 属性布局（gsAttrBatch 16 float 段，前 10 列有效；沿用基线 ATTR_* 常量序）
+// 高斯输入属性在 gsAttrBatch 每行中的列号
 constexpr uint8_t ATTR_MEAN_X = 0, ATTR_MEAN_Y = 1;
 constexpr uint8_t ATTR_CONIC_0 = 2, ATTR_CONIC_1 = 3, ATTR_CONIC_2 = 4;
 constexpr uint8_t ATTR_OPACITY = 5, ATTR_COLOR_R = 6, ATTR_COLOR_G = 7;
 constexpr uint8_t ATTR_COLOR_B = 8, ATTR_DEPTH = 9;
+constexpr uint32_t FLOATS_PER_PAIR = sizeof(float2) / sizeof(float);
+static_assert(GS_ATTR_STRIDE % FLOATS_PER_PAIR == 0);
 
 // -----------------------------------------------------------------------------
 // tile-done 两级 warp 归约（Kernel.md §9.4 / DESIGN-BRANCH-0.md §5.3）：
 // 全体 1024 线程（含 P5 outbound 线程，其 doneMask=1 计入统计）各持 1 像素 done 位，
-// warp 内 asc_reduce_add 归约 → lane0 分槽写 warpReduce[warpId]（32 warp × int32，
-// 分槽写无并发冲突）→ tid0 串行汇总写 tileSync[0]（唯一写者）。同地址并发写以
-// 写者分区规避，全程无原子。
+// pixIdx 为像素下标，warpId 和 laneId 分别为线程束编号和束内编号。
+// 每个 warp 的 lane0 将活跃标志写到 warpReduce[warpId]。第一个 warp 并行汇总，
+// 由 tid0 写入 tileSync[0]，全部像素完成时置 1。全程无原子。
 // __simt_callee__ 标记：VF（__simt_vf__）函数只能调用 simt_callee 函数
 // （arch35 编译器调用约定；simt_api 内部 asc_* 原语同为 __simt_callee__）。
 // -----------------------------------------------------------------------------
-__simt_callee__ __aicore__ inline void TileDoneReduce(uint64_t tid, uint32_t warpId, uint32_t laneId,
+__simt_callee__ __aicore__ inline void TileDoneReduce(uint64_t pixIdx, uint32_t warpId, uint32_t laneId,
                                       __ubuf__ uint8_t* doneMask,
                                       __ubuf__ int32_t* warpReduce, __ubuf__ uint8_t* tileSync)
 {
+    static_assert(NUM_WARPS == WARP_SIZE);  // 第一个 warp 的每个线程负责一个槽。
     asc_threadfence_block();                       // ① UB 写（doneMask / 累加器写回）对块内可见
-    const int32_t myDone = (int32_t)doneMask[tid]; // 本线程 done 位（outbound 恒 1）
-    asc_syncthreads();                             // ② 全 1024 线程到齐（含 warp 早退线程与 outbound）
-    const int32_t warpSum = asc_reduce_add(myDone);  // ③ warp 内 32 lane 归约（硬件原语）
+    const int32_t myDone = (int32_t)doneMask[pixIdx]; // ② 本线程 done 位（outbound 恒 1）
+    const int32_t active = asc_any(myDone == 0);   // ③ 束内任一像素未完成则标记活跃
     if (laneId == 0) {                             // ④ lane0 写本 warp 槽（分槽写，无并发冲突）
-        warpReduce[warpId] = warpSum;
+        warpReduce[warpId] = active;
     }
     asc_syncthreads();                             // ⑤ 32 个 warp 槽全部写入完成
-    if (tid == 0) {                                // ⑥ tid0 串行汇总 32 warp（唯一写者，无冲突）
-        int32_t total = 0;
-        for (uint32_t w = 0; w < NUM_WARPS; w++) {
-            total += warpReduce[w];
+    if (warpId == 0) {                             // ⑥ 第一个 warp 并行检查所有槽
+        const int32_t anyActive = asc_any(warpReduce[laneId]);
+        if (laneId == 0) {
+            tileSync[0] = static_cast<uint8_t>(!anyActive);
         }
-        tileSync[0] = (total >= (int32_t)THREAD_NUM) ? (uint8_t)1 : (uint8_t)0;  // 全 1024 像素 done
     }
     asc_syncthreads();                             // ⑦ tid0 写完成对全线程可见；VF 返回后经 V_S
                                                    //    事件对 SIMD S 流水可见（§6 事件链，T3）
 }
 
 // -----------------------------------------------------------------------------
-// FwdSimtCompute VF 线程体（Kernel.md §9.3 完整实现链；14 个 __ubuf__ 形参，无
-// __gm__ / 无标量参数——三类输入全经 UB 中转、批参数经 scalarParams 区段下发，
-// T12 消除 VF 线程 GM 随机读）：
+/**
+ * @brief 按排序列表并行载入本批高斯。每组线程分担读取一行的 5 对属性，写到共享 UB。
+ * @param[in] gs 全局高斯表，每行含 NUM_GS_ATTRIBUTES 个浮点数。
+ * @param[in] ids 本批首个高斯 ID 的地址。负 ID 映射到第 0 行，超出上界时填零。
+ * @param[in] nGauss 高斯表有效行数。
+ * @param[in] batchSize 本批有效 ID 数量。
+ * @param[in] tid 当前线程在块内的编号。
+ * @param[out] attrs 按列表顺序写入的属性，每行跨度为 GS_ATTR_STRIDE，供所有像素复用。
+ */
+__simt_callee__ __aicore__ inline void LoadGaussianBatch(
+    __gm__ const float* gs, __gm__ const int64_t* ids, int64_t nGauss, int64_t batchSize,
+    uint32_t tid, __ubuf__ float* attrs)
+{
+    const uint32_t index = tid / GATHER_LANES;
+    if (index >= batchSize) {
+        return;
+    }
+    const int64_t id = ids[index];
+    // 上游排序产生的 ID 应在 [0, nGauss) 内，nGauss 是输入 gs 的行数。
+    // 沿用原标量路径对异常输入的保护。负 ID 映射到第 0 行，越过上界或表为空时填零。
+    const int64_t row = id < 0 ? 0 : id;
+    const uint32_t lane = tid % GATHER_LANES;
+    __ubuf__ float* dst = attrs + index * GS_ATTR_STRIDE;
+    // 每次只访问有效属性，避免末行越界，也兼容仅按 float 对齐的输入。
+    for (uint32_t attr = lane * 2; attr < NUM_GS_ATTRIBUTES; attr += GATHER_LANES * 2) {
+        if (row < nGauss) {
+            const int64_t offset = row * NUM_GS_ATTRIBUTES + attr;
+            dst[attr] = gs[offset];
+            dst[attr + 1] = gs[offset + 1];
+        } else {
+            dst[attr] = 0.0f;
+            dst[attr + 1] = 0.0f;
+        }
+    }
+}
+
+// 每行高斯属性有 6 个填充位，取其中 4 个存放屏幕空间的外接矩形。
+constexpr uint32_t RECT_MIN_X = NUM_GS_ATTRIBUTES;
+constexpr uint32_t RECT_MAX_X = RECT_MIN_X + 1;
+constexpr uint32_t RECT_MIN_Y = RECT_MAX_X + 1;
+constexpr uint32_t RECT_MAX_Y = RECT_MIN_Y + 1;
+constexpr float SCREEN_LIMIT = 1048576.0f;
+constexpr float MIN_DIAGONAL = 1.0e-6f;
+constexpr float MIN_DET_RATIO = 0.0625f;
+constexpr float MAX_BOUND_OPACITY = 1024.0f;
+constexpr float ALPHA_U8_MAX = 255.0f;
+// 在理论阈值和投影半径上分别留出浮点舍入余量。
+constexpr float CUTOFF_LOG_FACTOR = 2.125f;
+constexpr float CUTOFF_MARGIN = 0.125f;
+constexpr float RADIUS_SCALE = 1.00001f;
+constexpr float RADIUS_MARGIN = 0.0001f;
+static_assert(RECT_MAX_Y < GS_ATTR_STRIDE);
+static_assert(KERNEL_GS_PER_BATCH <= THREAD_NUM);  // 每个高斯由一个线程计算矩形。
+static_assert(WARP_SIZE % WARP_COLS == 0 && N_PIXEL_1D % WARP_COLS == 0 && N_PIXEL_1D % WARP_ROWS == 0);
+
+/**
+ * @brief 为一个高斯计算屏幕空间外接矩形，供本批所有 warp 复用。
+ * @param[in,out] row UB 中该高斯的属性行，共 GS_ATTR_STRIDE 个 float。
+ *     从第 0～5 列读取中心、二次型系数和不透明度，将左右、上下边界依次写入第 10～13 列。
+ *
+ * 对正定二次型 Q = a·dx² + 2b·dx·dy + c·dy²，令 det = a·c - b²。
+ * 配方可得 Q ≥ (det/c)·dx² 且 Q ≥ (det/a)·dy²，两式分别限制 X、Y 方向。
+ * 有效贡献要求 Q ≤ R，其中 R = 2·ln(255·opacity)，故两轴半径为
+ * sqrt(R·c/det) 和 sqrt(R·a/det)。实际计算时向外放宽边界。
+ * 参数超出安全范围时，矩形覆盖整个有效坐标域，保留该高斯。
+ */
+__simt_callee__ __aicore__ inline void PrepareBounds(__ubuf__ float* row)
+{
+    const float x = row[ATTR_MEAN_X], y = row[ATTR_MEAN_Y];
+    const float a = row[ATTR_CONIC_0], b = fabsf(row[ATTR_CONIC_1]), c = row[ATTR_CONIC_2];
+    const float opacity = row[ATTR_OPACITY];
+    // warp 只筛选坐标绝对值 ≤ 2^20 的像素。对中心取相同上限，保证 |dx|、|dy| ≤ 2^21。
+    // 结合下方系数和行列式检查，逐像素二次型的各加权项绝对值至多约 2^62，避免 FP32 溢出。
+    // 中心越界时保留该高斯，由原混色路径计算 alpha。
+    const bool centerInRange = fabsf(x) <= SCREEN_LIMIT && fabsf(y) <= SCREEN_LIMIT;
+
+    const bool diagonalInRange =
+        a >= MIN_DIAGONAL && c >= MIN_DIAGONAL &&  // 防止 a*c 下溢；结合行列式检查，det/c 和 det/a 至少约为 6.25e-8。
+        a <= SCREEN_LIMIT && c <= SCREEN_LIMIT;    // 保证 a*c <= 2^40，避免 FP32 乘积溢出。
+
+    const bool opacityInRange =
+        opacity >= ALPHA_THRESHOLD &&  // 保证投影阈值 2*ln(255*opacity) 非负；取等时中心像素仍可达标。
+        opacity <= MAX_BOUND_OPACITY;  // 限制投影计算中 255*opacity 的范围；超限时保留该高斯，逐像素计算。
+
+    const float ac = a * c;
+    const float det = ac - b * b;
+    // det 相对 ac 太小时，相减可能损失精度，保守地保留该高斯。
+    const bool detInRange = det >= ac * MIN_DET_RATIO;
+    const bool safe = centerInRange && diagonalInRange && opacityInRange && detInRange;
+    // safe 为真时，Q ≥ ax·dx² 且 Q ≥ ay·dy²，分别用 ax、ay 计算 X、Y 方向的投影半径。
+    // safe 为假时，1.0f 仅作占位；后续跳过半径计算，直接写入覆盖筛选域的矩形。
+    const float ax = safe ? det / c : 1.0f;
+    const float ay = safe ? det / a : 1.0f;
+    const float scale = safe
+        ? RADIUS_SCALE * sqrtf(CUTOFF_LOG_FACTOR * logf(opacity * ALPHA_U8_MAX) + CUTOFF_MARGIN)
+        : 0.0f;
+    const float radiusX = safe ? scale * rsqrtf(ax) + RADIUS_MARGIN : 0.0f;
+    const float radiusY = safe ? scale * rsqrtf(ay) + RADIUS_MARGIN : 0.0f;
+    row[RECT_MIN_X] = safe ? x - radiusX : -SCREEN_LIMIT;
+    row[RECT_MAX_X] = safe ? x + radiusX : SCREEN_LIMIT;
+    row[RECT_MIN_Y] = safe ? y - radiusY : -SCREEN_LIMIT;
+    row[RECT_MAX_Y] = safe ? y + radiusY : SCREEN_LIMIT;
+}
+
+/**
+ * @brief 判断当前 warp 是否需要对该高斯逐像素计算 alpha。
+ * @param[in] row UB 中该高斯的属性行，读取 PrepareBounds 写入的四条边界。
+ * @param[in] minX 当前 warp 内像素的最小横坐标。
+ * @param[in] maxX 当前 warp 内像素的最大横坐标。
+ * @param[in] minY 当前 warp 内像素的最小纵坐标。
+ * @param[in] maxY 当前 warp 内像素的最大纵坐标。
+ * @return 两个矩形相交或贴边时返回 true。任一轴上的区间完全分离时返回 false，整组跳过该高斯。
+ */
+__simt_callee__ __aicore__ inline bool ScreenCandidate(__ubuf__ const float* row,
+    float minX, float maxX, float minY, float maxY)
+{
+    return minX <= row[RECT_MAX_X] && maxX >= row[RECT_MIN_X] &&
+           minY <= row[RECT_MAX_Y] && maxY >= row[RECT_MIN_Y];
+}
+
+// 首批在寄存器中取初值，后续批次从 UB 读取同一像素的累计状态。
+template <typename T>
+__simt_callee__ __aicore__ inline T LoadPixelState(bool first, __ubuf__ const T* state, uint32_t pixIdx,
+                                                   T initial)
+{
+    return first ? initial : state[pixIdx];
+}
+
+// -----------------------------------------------------------------------------
+// FwdSimtCompute 每批调用一次，先协同读取高斯，再逐像素混色。
 //   [0] tileCoordX / [1] tileCoordY   像素坐标（只读共享，SIMD MTE2 写入）
 //   [2..5] pixOutR/G/B/D              四路输出累加器（读改写，跨批持久化 T4）
 //   [6] lastCumsum / [7] kahanErr     ln 域累积透射率 s / Kahan 补偿 e（读改写）
 //   [8] lastIds                       int32 逐像素最后贡献高斯 id（读改写）
 //   [9] doneMask                      per-pixel done（读改写，跨批持久化）
-//   [10] scalarParams                 5×int64：prevOffset/currOffset/nPixel/calPixel/batchSize
-//   [11] gsAttrBatch                  [batchSize][16] 高斯属性批区（只读，前 10 列有效）
-//   [12] gsIdsBatch                   [batchSize] 高斯全局 id 批区（VF 不再读取——属性已按
-//                                     排序连续搬入 gsAttrBatch；保留形参仅为与 host
-//                                     asc_vf_call 14 实参签名对齐，正文不消费）
-//   [13] tileSync                     tile-done/warp 归约联合区段（写）：tileSync[0] 为
-//                                     tile-done 标志，(__ubuf__ int32_t*)&tileSync[32] 为
+//   [10] scalarParams                 5×int64：本批起点/tile 终点/首批标志/calPixel/batchSize
+//   [11] gsAttrBatch                  每行 16 个 float，本批使用前 batchSize 行。第 0～9 列由线程协同载入，
+//                                     第 10～13 列由本 VF 写入矩形边界，块内同步后各 warp 读取。
+//   [12..14] gs / ids / nGauss        全局属性表、排序列表和有效高斯数。
+//   [15] tileSync                     tile-done/warp 归约联合区段（写）
+//                                     tileSync[0] 为 tile-done 标志，(__ubuf__ int32_t*)&tileSync[32] 为
 //                                     warpReduceUb_（布局约束：warpReduceUb_ 紧邻
 //                                     tileDoneUb_ 32B 槽之后，见编排类 UbBuffInit）
 // 说明：背景色合成不在本 VF 内完成——VF 每批（≤256 高斯）调用一次，颜色累加器跨批
@@ -136,18 +273,30 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(THREAD_NUM) inline void FwdSimtCompute(
     __ubuf__ uint8_t*  doneMask,
     __ubuf__ int64_t*  scalarParams,
     __ubuf__ float*    gsAttrBatch,
-    __ubuf__ int64_t*  gsIdsBatch,
+    __gm__ const float* gs, __gm__ const int64_t* ids, int64_t nGauss,
     __ubuf__ uint8_t*  tileSync)
 {
     // ===== 头部：索引计算 + 标量参数首读（Kernel.md §9.2）=====
     const uint64_t tid    = AscendC::Simt::GetThreadIdx();   // 0..1023
-    const uint64_t pixIdx = tid;                             // 1 像素/线程：线程号即像素下标
-    const uint32_t warpId = (uint32_t)(tid / WARP_SIZE);     // tid >> 5
-    const uint32_t laneId = (uint32_t)(tid % WARP_SIZE);     // tid & 31
+    const uint32_t warpId = tid / WARP_SIZE;
+    const uint32_t laneId = tid % WARP_SIZE;
+    // 每个 warp 覆盖 8 列、4 行，按像素原下标读坐标和写结果。
+    const uint32_t row = warpId / WARPS_PER_ROW * WARP_ROWS + laneId / WARP_COLS;
+    const uint32_t col = warpId % WARPS_PER_ROW * WARP_COLS + laneId % WARP_COLS;
+    const uint32_t pixIdx = row * N_PIXEL_1D + col;
     const int64_t calPixel  = scalarParams[3];               // 实际计算像素数（== 1024）
     const int64_t batchSize = scalarParams[4];               // 本批高斯数 ≤ KERNEL_GS_PER_BATCH(256)
     const int64_t posBase   = scalarParams[0];               // 本批在排序列表中的起始位置（bwd 同系）
     __ubuf__ int32_t* warpReduce = (__ubuf__ int32_t*)&tileSync[32];  // warp 归约区（紧邻 tile-done 槽）
+
+    LoadGaussianBatch(gs, ids + posBase, nGauss, batchSize, tid, gsAttrBatch);
+    asc_syncthreads();  // 全块共享本批高斯属性。
+
+    // 每个高斯只计算一次投影矩形，供本批所有 warp 复用。
+    if (static_cast<int64_t>(tid) < batchSize) {
+        PrepareBounds(gsAttrBatch + tid * GS_ATTR_STRIDE);
+    }
+    asc_syncthreads();  // 等待所有矩形写完，并使 UB 写入对同一线程块内的其他 warp 可见。
 
     // ===== P5 越界像素防御（合同内恒 false；置 doneMask=1 并与全体线程共同走完归约，
     //       不参与则 tile-done 统计错，T9）=====
@@ -157,50 +306,60 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(THREAD_NUM) inline void FwdSimtCompute(
     }
 
     if (!outbound) {
-        // ===== 跨 VF 状态读回寄存器（T4：批界不重置，UB 累加器持久化；透射率寄存器化）=====
+        // 首批直接使用初值，后续批次从 UB 接续。
+        const bool first = scalarParams[2] != 0;
 #if GS_FWD_TRANS_MUL
-        // 乘性透射率：lastCumsum 存 trans（tile 开头置 1），跨批持久化
-        float trans = lastCumsum[pixIdx];       // T_{k-1}（首个 VF 读 tile 开头置的 1）
-        float s = 0.0f, err = 0.0f;             // log-domain 累加器（仅 GS_FWD_TRANS_MUL=0 分支使用）
+        float trans = LoadPixelState(first, lastCumsum, pixIdx, 1.0f);
+        float err = 0.0f;
 #else
-        float s    = lastCumsum[pixIdx];      // ln 域累积透射率 s = Σ ln(1−α)
-        float err  = kahanErr[pixIdx];        // Kahan 补偿项 e
-        float trans = expf(s);                // T_{k-1} = e^{s_{k-1}}（累加前透射率，T_ 保留位不传值）
+        float s = LoadPixelState(first, lastCumsum, pixIdx, 0.0f);
+        float err = LoadPixelState(first, kahanErr, pixIdx, 0.0f);
+        float trans = expf(s);
 #endif
-        float cR   = pixOutR[pixIdx];
-        float cG   = pixOutG[pixIdx];
-        float cB   = pixOutB[pixIdx];
-        float cD   = pixOutD[pixIdx];
-        int32_t lastId = lastIds[pixIdx];
-        uint8_t done   = doneMask[pixIdx];
+        float cR = LoadPixelState(first, pixOutR, pixIdx, 0.0f);
+        float cG = LoadPixelState(first, pixOutG, pixIdx, 0.0f);
+        float cB = LoadPixelState(first, pixOutB, pixIdx, 0.0f);
+        float cD = LoadPixelState(first, pixOutD, pixIdx, 0.0f);
+        int32_t lastId = LoadPixelState(first, lastIds, pixIdx, int32_t{0});
+        uint8_t done = LoadPixelState(first, doneMask, pixIdx, uint8_t{0});
 
         // ===== 像素坐标读入寄存器（批内只读，一次性提循环外；消除每高斯 2 次 per-thread UB
         //       读，对齐 Meta 5.3：px/py 进循环前定格，内层循环零 per-thread UB 读）=====
         const float px = tileCoordX[pixIdx];
         const float py = tileCoordY[pixIdx];
 
-        // ===== 批内串行循环：高斯维保序（accumulation_order = sequential，T5/T11）
-        //       + warp 安全一致退出（asc_any warp 级原语）。对齐 Meta 控制流：
-        //       单层 if(active){ if (alpha>=thr){...} } 嵌套、无 continue （P0），
-        //       10 属性命名变量一次读 + fminf 裁剪，让编译器更易调度内层循环 =====
-        for (int64_t b = 0; b < batchSize; b++) {
-            if (!asc_any(static_cast<int32_t>(done == 0))) {      // warp 全灭一致退出（warp 安全）
-                break;
-            }
-            if (done == 0) {                                         // 已 done 线程空转，保持 warp 迭代对齐
+        // 每轮由整个 warp 筛选最多 32 个高斯，按原顺序逐像素混色。
+        // 已完成的像素只退出本轮混色，仍须为同一 warp 的其他像素筛选下一轮高斯。
+        // 任一像素坐标超出可筛选范围时，整组按原列表混色。
+        const bool bounded = !asc_any(!(fabsf(px) <= SCREEN_LIMIT && fabsf(py) <= SCREEN_LIMIT));
+        const float minX = asc_reduce_min(px), maxX = asc_reduce_max(px);
+        const float minY = asc_reduce_min(py), maxY = asc_reduce_max(py);
+        // 当前 warp 负责固定的 32 个像素，每轮检查最多 32 个高斯；所有像素均已完成时停止取下一组。
+        for (uint32_t base = 0; base < batchSize && asc_any(done == 0); base += WARP_SIZE) {
+            const uint32_t g = base + laneId;
+            // 每个 lane 检查高斯 g。尾组中 g 超出本批的 lane 没有对应高斯，即使关闭矩形筛选也跳过。
+            // candidate 为真时，各未完成像素仍需计算该高斯的 alpha。
+            const bool candidate = g < batchSize && (!bounded ||
+                ScreenCandidate(gsAttrBatch + g * GS_ATTR_STRIDE, minX, maxX, minY, maxY));
+            // ballot 返回给各 lane 相同的掩码：第 i 位为 1 表示保留本批高斯 base+i；全零时整组像素跳过本轮高斯。
+            uint32_t mask = asc_ballot(static_cast<int32_t>(candidate));
+            while (mask != 0 && done == 0) {  // 当前像素完成后退出候选循环，其他未完成像素继续混色。
+                const uint32_t b = base + __builtin_ctz(mask);  // 取最低置位，按原列表顺序得到本批高斯下标。
+                mask &= mask - 1;  // 清除刚选中的位，本轮仍用已保存的 b 混色。
                 // 本高斯全局排序位置（lastIds 记排序位置，供 bwd 判界）
                 const int64_t gsPos = posBase + b;
                 // 10 属性命名变量一次读（gsAttrBatch 已按排序序连续搬入）
-                const float gMeanX = gsAttrBatch[b * GS_ATTR_STRIDE + ATTR_MEAN_X];
-                const float gMeanY = gsAttrBatch[b * GS_ATTR_STRIDE + ATTR_MEAN_Y];
-                const float gConic0 = gsAttrBatch[b * GS_ATTR_STRIDE + ATTR_CONIC_0];
-                const float gConic1 = gsAttrBatch[b * GS_ATTR_STRIDE + ATTR_CONIC_1];
-                const float gConic2 = gsAttrBatch[b * GS_ATTR_STRIDE + ATTR_CONIC_2];
-                const float gOpacity = gsAttrBatch[b * GS_ATTR_STRIDE + ATTR_OPACITY];
-                const float gColorR = gsAttrBatch[b * GS_ATTR_STRIDE + ATTR_COLOR_R];
-                const float gColorG = gsAttrBatch[b * GS_ATTR_STRIDE + ATTR_COLOR_G];
-                const float gColorB = gsAttrBatch[b * GS_ATTR_STRIDE + ATTR_COLOR_B];
-                const float gDepth = gsAttrBatch[b * GS_ATTR_STRIDE + ATTR_DEPTH];
+                const auto pairs = reinterpret_cast<__ubuf__ const float2*>(gsAttrBatch + b * GS_ATTR_STRIDE);
+                const float gMeanX = pairs[ATTR_MEAN_X / FLOATS_PER_PAIR].x;
+                const float gMeanY = pairs[ATTR_MEAN_Y / FLOATS_PER_PAIR].y;
+                const float gConic0 = pairs[ATTR_CONIC_0 / FLOATS_PER_PAIR].x;
+                const float gConic1 = pairs[ATTR_CONIC_1 / FLOATS_PER_PAIR].y;
+                const float gConic2 = pairs[ATTR_CONIC_2 / FLOATS_PER_PAIR].x;
+                const float gOpacity = pairs[ATTR_OPACITY / FLOATS_PER_PAIR].y;
+                const float gColorR = pairs[ATTR_COLOR_R / FLOATS_PER_PAIR].x;
+                const float gColorG = pairs[ATTR_COLOR_G / FLOATS_PER_PAIR].y;
+                const float gColorB = pairs[ATTR_COLOR_B / FLOATS_PER_PAIR].x;
+                const float gDepth = pairs[ATTR_DEPTH / FLOATS_PER_PAIR].y;
 
                 // 公式 #1：EWA二次型（四路累加器寄存器化；运算序镜像基线 Adds/Mul/Muls/Axpy 链）
                 const float dx = px - gMeanX;                    // px - μx（二次型符号不变）
@@ -222,7 +381,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(THREAD_NUM) inline void FwdSimtCompute(
                     const float tPrev = trans;
                     const float nextT = tPrev * (1.0f - alpha);   // = T_k（数学等价）
                     if (nextT <= PER_PIXEL_DONE_THRESHOLD) {
-                        done = 1;
+                        done = 1;  // 当前像素的剩余透射率已达到早停条件，后续高斯无需再为它计算 alpha。
                         lastId = (int32_t)gsPos;
                     } else {
                         const float weight = tPrev * alpha;
@@ -248,7 +407,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(THREAD_NUM) inline void FwdSimtCompute(
             }
         }
 
-        // ===== 末尾写回 UB 累加器（per-pixel 索引 pixIdx = tid 互斥，无并发写、无原子；
+        // ===== 末尾写回 UB 累加器（per-pixel 索引 pixIdx 互斥，无并发写、无原子；
         //       T4 跨批持久化，批界不重置）=====
 #if GS_FWD_TRANS_MUL
         lastCumsum[pixIdx] = trans;          // 乘性透射率持久化（tile 开头置 1）
@@ -270,7 +429,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(THREAD_NUM) inline void FwdSimtCompute(
     }
 
     // ===== tile-done 统计（全体线程含 outbound 参与；P4 判据来源，§9.4）=====
-    TileDoneReduce(tid, warpId, laneId, doneMask, warpReduce, tileSync);
+    // 外层仅在还有下一批时读取完成标志，末批只需同步写回。
+    const int64_t tileEnd = scalarParams[1];
+    if (posBase + batchSize < tileEnd) {
+        TileDoneReduce(pixIdx, warpId, laneId, doneMask, warpReduce, tileSync);
+    } else {
+        asc_threadfence_block();
+        asc_syncthreads();
+    }
 }
 
 // -----------------------------------------------------------------------------

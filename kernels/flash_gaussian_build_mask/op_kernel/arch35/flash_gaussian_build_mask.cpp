@@ -37,9 +37,9 @@
 //       normal 用 FlashGaussianBuildMaskTilingData，empty 用
 //       FlashGaussianBuildMaskEmptyTilingData，互不复用）。
 //
-//   签名与 docs/flash_gaussian_build_mask/develop/proto.md §3 一致：8 输入 + 3 输出
-//   + workspace + tiling，全 GM_ADDR；第 8 参数保留参考源字面名 gathermask
-//   （OpDef 输入名为 gather_mask，历史拼写差异按 proto.md 原样保留）。
+//   签名与 OpDef 一致：7 输入 + 3 输出 + workspace + tiling，全 GM_ADDR；
+//   分桶中转区由 Host Tiling 在 User Workspace 中统一分配，kernel 经
+//   AscendC::GetUserWorkspace(workspace) 获取基址。
 //
 // CONTENTS:
 //   - template <bool isEmptyTensor> __global__ __aicore__ void
@@ -56,14 +56,17 @@
 // Kernel.md §1 / TilingKey.md），留此注释备溯。
 // =============================================================================
 
-#include "kernel_operator.h"                                        // Ascend C kernel framework (AscendC:: namespace)
-#include "flash_gaussian_build_mask_tiling_struct.h"                // FlashGaussianBuildMaskTilingData / FlashGaussianBuildMaskEmptyTilingData
-#include "flash_gaussian_build_mask_struct.h"                       // ASCENDC_TPL BOOL isEmptyTensor 声明（模板实例化依据，asc_opc 检测）
-#include "flash_gaussian_build_mask_kernel.h"                       // FlashGaussianBuildMaskKernel<T>（normal 主模板，tilingKey=0）
-#include "flash_gaussian_build_mask_empty.h"                        // FlashGaussianBuildMaskEmptyKernel<T>（empty 短路模板，tilingKey=1）
+#include "kernel_operator.h"                         // Ascend C kernel framework (AscendC:: namespace)
+#include "flash_gaussian_build_mask_tiling_struct.h" // FlashGaussianBuildMaskTilingData / FlashGaussianBuildMaskEmptyTilingData
+#include "flash_gaussian_build_mask_struct.h" // ASCENDC_TPL BOOL isEmptyTensor 声明（模板实例化依据，asc_opc 检测）
+#include "flash_gaussian_build_mask_kernel.h" // FlashGaussianBuildMaskKernel<T>（normal 主模板，tilingKey=0）
+#include "flash_gaussian_build_mask_empty.h" // FlashGaussianBuildMaskEmptyKernel<T>（empty 短路模板，tilingKey=1）
 
 // ===========================================================================
 // template <bool isEmptyTensor> __global__ __aicore__ void flash_gaussian_build_mask
+// 调用阶段：Kernel 启动分发阶段 · 设备侧核函数总入口（按编译期模板参数
+//   isEmptyTensor 分发：true 进入 empty 零填充短路模板；false 提取 tile 行分桶
+//   User Workspace 基址后进入 normal 主模板依次执行 Init 与 Process）
 //
 // Key 传递: TilingKey.md（isEmptyTensor）→ flash_gaussian_build_mask_struct.h
 //           （ASCENDC_TPL_ARGS_DECL/SEL）→ 本文件模板参数；asc_opc 按 TPL_SEL 块
@@ -77,21 +80,18 @@
 //   depths     — input, [B, C, 1, N] float32
 //   cnt        — input, [B, C] or [B, C, 1] int32（每视图有效高斯数，g < cnt 截断）
 //   tile_grid  — input, [NumTile, 2] float32（[t,0]=ty、[t,1]=tx）
-//   gathermask — input, [BLOCK_NUM, 20, N] float32（gather_mask 核间/级间中转区，
-//                语义上不参与输出数学）
 //   tile_sum     — output, [B, C, NumTile, 1] int32
 //   tile_depths  — output, [B, C, NumTile, N] float32
 //   gauss_index  — output, [B, C, NumTile, N] float32
-//   workspace  — workspace buffer（仅框架系统段，kernel 不感知）
+//   workspace  — workspace buffer（系统段 + Tiling 分配的 tile 行分桶 User Workspace）
 //   tiling     — tiling data buffer（normal: FlashGaussianBuildMaskTilingData /
 //                empty: FlashGaussianBuildMaskEmptyTilingData）
 // ===========================================================================
 template <bool isEmptyTensor>
-__global__ __aicore__ void flash_gaussian_build_mask(GM_ADDR means2d, GM_ADDR opacity, GM_ADDR conics,
-                                                     GM_ADDR covars2d, GM_ADDR depths, GM_ADDR cnt,
-                                                     GM_ADDR tile_grid, GM_ADDR gathermask, GM_ADDR tile_sum,
-                                                     GM_ADDR tile_depths, GM_ADDR gauss_index,
-                                                     GM_ADDR workspace, GM_ADDR tiling)
+__global__ __aicore__ void flash_gaussian_build_mask(GM_ADDR means2d, GM_ADDR opacity, GM_ADDR conics, GM_ADDR covars2d,
+                                                     GM_ADDR depths, GM_ADDR cnt, GM_ADDR tile_grid, GM_ADDR tile_sum,
+                                                     GM_ADDR tile_depths, GM_ADDR gauss_index, GM_ADDR workspace,
+                                                     GM_ADDR tiling)
 {
     // REGISTER_NONE_TILING: tiling data 由 GET_TILING_DATA_WITH_STRUCT 手动读取，
     // 非框架自动 tiling。
@@ -116,8 +116,9 @@ __global__ __aicore__ void flash_gaussian_build_mask(GM_ADDR means2d, GM_ADDR op
         // normal 主模板（tilingKey=0，…_0_mix_aiv）：Y 预过滤 → 包围盒粗过滤 →
         // 中心/椭圆精过滤 → GatherMask 有序压缩（DESIGN-BRANCH-0.md §3–§5）。
         GET_TILING_DATA_WITH_STRUCT(FlashGaussianBuildMaskTilingData, tilingData, tiling);
+        GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
         FlashGaussianBuildMaskKernel<DTYPE_MEANS2D> op;
-        op.Init(means2d, opacity, conics, covars2d, depths, cnt, tile_grid, gathermask, tile_sum, tile_depths,
+        op.Init(means2d, opacity, conics, covars2d, depths, cnt, tile_grid, userWorkspace, tile_sum, tile_depths,
                 gauss_index, &tilingData, &pipe);
         op.Process();
     }

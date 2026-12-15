@@ -35,7 +35,6 @@ struct TensorResources {
     void *depthsDeviceAddr = nullptr;
     void *cntDeviceAddr = nullptr;
     void *tileGridDeviceAddr = nullptr;
-    void *gatherMaskDeviceAddr = nullptr;
     void *tileSumDeviceAddr = nullptr;
     void *tileDepthsDeviceAddr = nullptr;
     void *gaussIndexDeviceAddr = nullptr;
@@ -47,7 +46,6 @@ struct TensorResources {
     aclTensor *depthsTensor = nullptr;
     aclTensor *cntTensor = nullptr;
     aclTensor *tileGridTensor = nullptr;
-    aclTensor *gatherMaskTensor = nullptr;
     aclTensor *tileSumTensor = nullptr;
     aclTensor *tileDepthsTensor = nullptr;
     aclTensor *gaussIndexTensor = nullptr;
@@ -59,10 +57,6 @@ int InitializeTensors(TensorResources &resources)
     int64_t cameraNum = 1;
     int64_t gaussNum = 256;
     int64_t numTile = kNumTile;
-    // gather_mask has one scratch row per active AIV core; query the real core count.
-    int64_t coreNum = 0;
-    const aclError infoRet = aclrtGetDeviceInfo(0, ACL_DEV_ATTR_VECTOR_CORE_NUM, &coreNum);
-    const int64_t blockNum = (infoRet == ACL_SUCCESS && coreNum > 0) ? coreNum : 64;
 
     std::vector<int64_t> means2dShape = {batchSize, cameraNum, 2, gaussNum};
     std::vector<int64_t> opacityShape = {batchSize, cameraNum, 1, gaussNum};
@@ -72,7 +66,6 @@ int InitializeTensors(TensorResources &resources)
     std::vector<int64_t> depthsShape = {batchSize, cameraNum, 1, gaussNum};
     std::vector<int64_t> cntShape = {batchSize, cameraNum, 1};
     std::vector<int64_t> tileGridShape = {numTile, 2};
-    std::vector<int64_t> gatherMaskShape = {blockNum, 20, gaussNum};
     std::vector<int64_t> tileSumShape = {1, 1, numTile, 1};
     std::vector<int64_t> tileDepthsShape = {batchSize, cameraNum, numTile, gaussNum};
     std::vector<int64_t> gaussIndexShape = {batchSize, cameraNum, numTile, gaussNum};
@@ -84,7 +77,6 @@ int InitializeTensors(TensorResources &resources)
     std::vector<float> depthsHostData(GetShapeSize(depthsShape), 5.0f);
     std::vector<int32_t> cntHostData(GetShapeSize(cntShape), 100);
     std::vector<float> tileGridHostData(GetShapeSize(tileGridShape), 0.0f);
-    std::vector<float> gatherMaskHostData(GetShapeSize(gatherMaskShape), 1.0f);
     std::vector<int32_t> tileSumHostData(GetShapeSize(tileSumShape), 0);
     std::vector<float> tileDepthsHostData(GetShapeSize(tileDepthsShape), 0.0f);
     std::vector<float> gaussIndexHostData(GetShapeSize(gaussIndexShape), 0.0f);
@@ -124,11 +116,6 @@ int InitializeTensors(TensorResources &resources)
     if (!CHECK_RET(ret == ACL_SUCCESS))
         return ret;
 
-    ret = CreateAclTensor(gatherMaskHostData, gatherMaskShape, &resources.gatherMaskDeviceAddr, aclDataType::ACL_FLOAT,
-                          &resources.gatherMaskTensor);
-    if (!CHECK_RET(ret == ACL_SUCCESS))
-        return ret;
-
     ret = CreateAclTensor(tileSumHostData, tileSumShape, &resources.tileSumDeviceAddr, aclDataType::ACL_INT32,
                           &resources.tileSumTensor);
     if (!CHECK_RET(ret == ACL_SUCCESS))
@@ -158,9 +145,9 @@ int ExecuteFlashGaussianBuildMask(TensorResources &resources, aclrtStream stream
 
     int ret = aclnnFlashGaussianBuildMaskGetWorkspaceSize(
         resources.means2dTensor, resources.opacityTensor, resources.conicsTensor, resources.covars2dTensor,
-        resources.depthsTensor, resources.cntTensor, resources.tileGridTensor, resources.gatherMaskTensor, imageWidth,
-        imageHeight, tileSize, bboxMult, resources.tileSumTensor, resources.tileDepthsTensor,
-        resources.gaussIndexTensor, workspaceSize, &executor);
+        resources.depthsTensor, resources.cntTensor, resources.tileGridTensor, imageWidth, imageHeight, tileSize,
+        bboxMult, resources.tileSumTensor, resources.tileDepthsTensor, resources.gaussIndexTensor, workspaceSize,
+        &executor);
 
     if (!CHECK_RET(ret == ACL_SUCCESS)) {
         LOG_PRINT("aclnnFlashGaussianBuildMaskGetWorkspaceSize failed. ERROR: %d\n", ret);
@@ -205,7 +192,6 @@ void CleanupResources(TensorResources &resources, void *workspaceAddr, aclrtStre
     DestroyAclTensorIfPresent(resources.depthsTensor);
     DestroyAclTensorIfPresent(resources.cntTensor);
     DestroyAclTensorIfPresent(resources.tileGridTensor);
-    DestroyAclTensorIfPresent(resources.gatherMaskTensor);
     DestroyAclTensorIfPresent(resources.tileSumTensor);
     DestroyAclTensorIfPresent(resources.tileDepthsTensor);
     DestroyAclTensorIfPresent(resources.gaussIndexTensor);
@@ -217,7 +203,6 @@ void CleanupResources(TensorResources &resources, void *workspaceAddr, aclrtStre
     FreeDeviceAddrIfPresent(resources.depthsDeviceAddr);
     FreeDeviceAddrIfPresent(resources.cntDeviceAddr);
     FreeDeviceAddrIfPresent(resources.tileGridDeviceAddr);
-    FreeDeviceAddrIfPresent(resources.gatherMaskDeviceAddr);
     FreeDeviceAddrIfPresent(resources.tileSumDeviceAddr);
     FreeDeviceAddrIfPresent(resources.tileDepthsDeviceAddr);
     FreeDeviceAddrIfPresent(resources.gaussIndexDeviceAddr);

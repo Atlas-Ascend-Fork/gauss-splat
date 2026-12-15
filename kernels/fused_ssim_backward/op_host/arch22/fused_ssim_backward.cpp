@@ -31,7 +31,14 @@ static const int64_t NEED_GRAD_IMG2_ATTR_INDEX = 1;
 namespace optiling {
 static ge::graphStatus Tiling4FusedSsimBackward(gert::TilingContext *context)
 {
-    auto platformInfo = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    if (context->GetAttrs() == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    auto platform = context->GetPlatformInfo();
+    if (platform == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    auto platformInfo = platform_ascendc::PlatformAscendC(platform);
     int64_t aivCoreNum = platformInfo.GetCoreNumAiv();
     if (aivCoreNum == 0) {
         return ge::GRAPH_FAILED;
@@ -43,7 +50,7 @@ static ge::graphStatus Tiling4FusedSsimBackward(gert::TilingContext *context)
     // Shape comes from grad_ssim_map (input 0). All other [B,C,H,W] inputs share it;
     // weight is 1D length-16.
     const gert::StorageShape *gShape = context->GetInputShape(GRAD_SSIM_MAP_PTR_INDEX);
-    if (gShape == nullptr) {
+    if (gShape == nullptr || gShape->GetStorageShape().GetDimNum() != 4U) {
         return ge::GRAPH_FAILED;
     }
     int64_t b = gShape->GetStorageShape().GetDim(DIM_B);
@@ -58,9 +65,14 @@ static ge::graphStatus Tiling4FusedSsimBackward(gert::TilingContext *context)
     auto attrs = context->GetAttrs();
     // CANN 8.5: Int() attr stored in 8-byte slot but only low 32 bits hold value;
     // upper 32 bits carry a type-tag-ish 0x10007 mask -- read via int32_t ptr to avoid garbage.
-    int64_t windowSize = static_cast<int64_t>(*(attrs->GetAttrPointer<int32_t>(WINDOW_SIZE_ATTR_INDEX)));
+    const int32_t *windowPtr = attrs->GetAttrPointer<int32_t>(WINDOW_SIZE_ATTR_INDEX);
+    const int32_t *needGradImg2Ptr = attrs->GetAttrPointer<int32_t>(NEED_GRAD_IMG2_ATTR_INDEX);
+    if (windowPtr == nullptr || needGradImg2Ptr == nullptr || *windowPtr <= 0) {
+        return ge::GRAPH_FAILED;
+    }
+    int64_t windowSize = static_cast<int64_t>(*windowPtr);
     int64_t radius = windowSize / 2;
-    int64_t needGradImg2 = static_cast<int64_t>(*(attrs->GetAttrPointer<int32_t>(NEED_GRAD_IMG2_ATTR_INDEX)));
+    int64_t needGradImg2 = static_cast<int64_t>(*needGradImg2Ptr);
 
     // Same row-band tiling as forward: split image's H rows across coresPerImage
     // cores so each core sees its 7-row halo within a single image (no bc cross).
@@ -130,6 +142,9 @@ static ge::graphStatus Tiling4FusedSsimBackward(gert::TilingContext *context)
     tiling.set_numWChunks(numWChunks);
 
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
+    if (currentWorkspace == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
     currentWorkspace[0] = sysWorkspaceByteSize + static_cast<size_t>(userWsBytes) + RESERVED_WORKSPACE_SIZE;
 
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());

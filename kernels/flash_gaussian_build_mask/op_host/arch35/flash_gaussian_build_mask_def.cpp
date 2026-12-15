@@ -15,8 +15,8 @@
 // ROLE: Operator definition (OpDef) for FlashGaussianBuildMask.
 //   The OpDef below is kept item-by-item consistent with the interface truth
 //   recorded in docs/flash_gaussian_build_mask/develop/proto.md:
-//   - 8 OPTIONAL inputs  : means2d / opacity / conics / covars2d / depths /
-//                          cnt / tile_grid / gather_mask
+//   - 7 OPTIONAL inputs  : means2d / opacity / conics / covars2d / depths /
+//                          cnt / tile_grid
 //   - 3 REQUIRED outputs : tile_sum / tile_depths / gauss_index
 //   - 3 required attrs   : image_width (Float) / image_height (Float) /
 //                          tile_size (Int)
@@ -100,11 +100,6 @@ public:
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
         this->Input("tile_grid")
-            .ParamType(OPTIONAL)
-            .DataType({ge::DT_FLOAT})
-            .Format({ge::FORMAT_ND})
-            .UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("gather_mask")
             .ParamType(OPTIONAL)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})

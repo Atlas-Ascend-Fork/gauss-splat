@@ -83,9 +83,11 @@ constexpr float LINEAR_APPROX_VALUE_B = 0.7729f;
 
 class FlashGaussianBuildMask {
 public:
-    __aicore__ inline FlashGaussianBuildMask() {}
+    __aicore__ inline FlashGaussianBuildMask()
+    {
+    }
 
-    __aicore__ inline void GetTilingData(const FlashGaussianBuildMaskTilingData* tiling_data)
+    __aicore__ inline void GetTilingData(const FlashGaussianBuildMaskTilingData *tiling_data)
     {
         tileNumPerScore = tiling_data->tileNumPerScore;
         tileNumPerLcore = tiling_data->tileNumPerLcore;
@@ -103,7 +105,7 @@ public:
         ubTotalSize = tiling_data->ubTotalSize;
     }
 
-    __aicore__ inline void PreInit(const FlashGaussianBuildMaskTilingData* tiling_data)
+    __aicore__ inline void PreInit(const FlashGaussianBuildMaskTilingData *tiling_data)
     {
         ASSERT(GetBlockNum() != 0 && "Block Dim can not be Zero!");
         GetTilingData(tiling_data);
@@ -125,23 +127,24 @@ public:
                                             GM_ADDR tile_sum, GM_ADDR tile_depths, GM_ADDR gauss_index)
     {
         uint64_t baseGaussSize = batchSize * cameraNum * gaussNum;
-        means2dGM.SetGlobalBuffer((__gm__ DTYPE_MEANS2D*)means2d, baseGaussSize * MEANS2D_TAIL_DIM);
-        opacityGM.SetGlobalBuffer((__gm__ DTYPE_OPACITY*)opacity, baseGaussSize);
-        conicsGM.SetGlobalBuffer((__gm__ DTYPE_CONICS*)conics, baseGaussSize * CONICS_TAIL_DIM);
-        covars2dGM.SetGlobalBuffer((__gm__ DTYPE_COVARS2D*)covars2d, baseGaussSize * COVARS2D_TAIL_DIM);
-        cntGM.SetGlobalBuffer((__gm__ DTYPE_CNT*)cnt, batchSize * cameraNum);
-        tilegridGM.SetGlobalBuffer((__gm__ DTYPE_TILE_GRID*)tile_grid, numTile * TILE_GRID_TAIL_DIM);
-        depthsGM.SetGlobalBuffer((__gm__ DTYPE_DEPTHS*)depths, baseGaussSize);
-        gathermaskGM.SetGlobalBuffer((__gm__ DTYPE_GATHER_MASK*)gathermask, BLOCK_NUM * GATHER_NUM * gaussNum);
-        gaussindexGM.SetGlobalBuffer((__gm__ DTYPE_GAUSS_INDEX*)gauss_index, baseGaussSize * numTile);
-        tiledepthsGM.SetGlobalBuffer((__gm__ DTYPE_TILE_DEPTHS*)tile_depths, baseGaussSize * numTile);
-        tilesumGM.SetGlobalBuffer((__gm__ DTYPE_TILE_SUM*)tile_sum, batchSize * cameraNum * numTile);
+        means2dGM.SetGlobalBuffer((__gm__ DTYPE_MEANS2D *)means2d, baseGaussSize * MEANS2D_TAIL_DIM);
+        opacityGM.SetGlobalBuffer((__gm__ DTYPE_OPACITY *)opacity, baseGaussSize);
+        conicsGM.SetGlobalBuffer((__gm__ DTYPE_CONICS *)conics, baseGaussSize * CONICS_TAIL_DIM);
+        covars2dGM.SetGlobalBuffer((__gm__ DTYPE_COVARS2D *)covars2d, baseGaussSize * COVARS2D_TAIL_DIM);
+        cntGM.SetGlobalBuffer((__gm__ DTYPE_CNT *)cnt, batchSize * cameraNum);
+        tilegridGM.SetGlobalBuffer((__gm__ DTYPE_TILE_GRID *)tile_grid, numTile * TILE_GRID_TAIL_DIM);
+        depthsGM.SetGlobalBuffer((__gm__ DTYPE_DEPTHS *)depths, baseGaussSize);
+        gathermaskGM.SetGlobalBuffer((__gm__ float *)gathermask,
+                                     static_cast<uint64_t>(blockDim) * GATHER_NUM * gaussNum);
+        gaussindexGM.SetGlobalBuffer((__gm__ DTYPE_GAUSS_INDEX *)gauss_index, baseGaussSize * numTile);
+        tiledepthsGM.SetGlobalBuffer((__gm__ DTYPE_TILE_DEPTHS *)tile_depths, baseGaussSize * numTile);
+        tilesumGM.SetGlobalBuffer((__gm__ DTYPE_TILE_SUM *)tile_sum, batchSize * cameraNum * numTile);
         // 两次gather结果存放：
         //  第一次：means2d + opactiy + conics + rect + depths + gatherIndex = 12
         //  第二次：means2d + opactiy + conics + depths + gatherIndex = 8
     }
 
-    __aicore__ inline void LocalBufferInit(TPipe* pipe)
+    __aicore__ inline void LocalBufferInit(TPipe *pipe)
     {
         uint64_t baseBufferSize = taskNumPerLoop * FLOAT_SIZE;
         this->_pipe = pipe;
@@ -164,7 +167,7 @@ public:
     __aicore__ inline void Init(GM_ADDR means2d, GM_ADDR opacity, GM_ADDR conics, GM_ADDR covars2d, GM_ADDR depths,
                                 GM_ADDR cnt, GM_ADDR tile_grid, GM_ADDR gathermask, GM_ADDR tile_sum,
                                 GM_ADDR tile_depths, GM_ADDR gauss_index,
-                                const FlashGaussianBuildMaskTilingData* tiling_data, TPipe* pipe)
+                                const FlashGaussianBuildMaskTilingData *tiling_data, TPipe *pipe)
     {
         PreInit(tiling_data);
         GlobalBufferInit(means2d, opacity, conics, covars2d, depths, cnt, tile_grid, gathermask, tile_sum, tile_depths,
@@ -530,8 +533,8 @@ public:
         taskLoop = static_cast<int32_t>((totalGaussNum + taskNumPerLoop - 1) / taskNumPerLoop);
     }
 
-    __aicore__ inline void ComputingForSingleTile(uint32_t batchIdx, uint32_t cameraIdx, float* tileGridXArr,
-                                                  float* tileGridYArr)
+    __aicore__ inline void ComputingForSingleTile(uint32_t batchIdx, uint32_t cameraIdx, float *tileGridXArr,
+                                                  float *tileGridYArr)
     {
         for (uint32_t tileLoopIndex = 0; tileLoopIndex < tileNumPerCore; tileLoopIndex++) {
             cntGaussNum = yFilterGaussNum;
@@ -671,7 +674,7 @@ public:
                  taskNumPerCurLoop);
     }
 
-    __aicore__ inline void CopyInTileGrid(uint32_t tileLoopIndex, float* tileGridXArr, float* tileGridYArr)
+    __aicore__ inline void CopyInTileGrid(uint32_t tileLoopIndex, float *tileGridXArr, float *tileGridYArr)
     {
         tileGridX = tileGridXArr[tileLoopIndex];
         tileGridY = tileGridYArr[tileLoopIndex];
@@ -776,7 +779,7 @@ public:
         Compare(CompareTensor[taskNumPerCurLoop * COMPARE_OFFSET_2], ComputingTensor[taskNumPerCurLoop],
                 ComputingTensor[taskNumPerCurLoop * COMPUTE_OFFSET_2], CMPMODE::GT, taskNumPerCurLoop);
         And(CompareTensor, CompareTensor[taskNumPerCurLoop], CompareTensor[taskNumPerCurLoop * COMPARE_OFFSET_2],
-            taskNumPerCurLoop);  // all_in_mask
+            taskNumPerCurLoop); // all_in_mask
     }
 
     __aicore__ inline void BoundFilter(uint32_t taskLoopIndex)
@@ -864,7 +867,7 @@ public:
             CompareTensor[taskNumPerCurLoop * COMPARE_OFFSET_4], taskNumPerCurLoop);
         And(CompareTensor[taskNumPerCurLoop], CompareTensor[taskNumPerCurLoop],
             CompareTensor[taskNumPerCurLoop * COMPARE_OFFSET_2],
-            taskNumPerCurLoop);  // center_flag
+            taskNumPerCurLoop); // center_flag
     }
 
     __aicore__ inline void BlockIntersectEllipse()
@@ -1064,7 +1067,7 @@ public:
     }
 
 private:
-    TPipe* _pipe;
+    TPipe *_pipe;
     TBuf<TPosition::VECCALC> InputTensorBuffer, MaskTensorBuffer;
     TBuf<TPosition::VECCALC> ComputingTensorBuffer, CompareTensorBuffer, GatherIndexTensorBuffer, TileSumTensorBuffer;
     LocalTensor<float> InputTensor, MaskTensor, ComputingTensor, GatherIndexTensor;
@@ -1080,7 +1083,7 @@ private:
     GlobalTensor<DTYPE_DEPTHS> depthsGM;
     GlobalTensor<DTYPE_TILE_SUM> tilesumGM;
     GlobalTensor<DTYPE_TILE_DEPTHS> tiledepthsGM;
-    GlobalTensor<DTYPE_GATHER_MASK> gathermaskGM;
+    GlobalTensor<float> gathermaskGM;
     GlobalTensor<DTYPE_GAUSS_INDEX> gaussindexGM;
 
     float imageWidth, imageHeight, tileSize;
@@ -1093,15 +1096,16 @@ private:
 
 extern "C" __global__ __aicore__ void flash_gaussian_build_mask(GM_ADDR means2d, GM_ADDR opacity, GM_ADDR conics,
                                                                 GM_ADDR covars2d, GM_ADDR depths, GM_ADDR cnt,
-                                                                GM_ADDR tile_grid, GM_ADDR gathermask, GM_ADDR tile_sum,
+                                                                GM_ADDR tile_grid, GM_ADDR tile_sum,
                                                                 GM_ADDR tile_depths, GM_ADDR gauss_index,
                                                                 GM_ADDR workspace, GM_ADDR tiling)
 {
     TPipe pipe;
     GET_TILING_DATA(tiling_data, tiling);
+    GM_ADDR userWorkspace = GetUserWorkspace(workspace);
     if (TILING_KEY_IS(1)) {
         FlashGaussianBuildMask op;
-        op.Init(means2d, opacity, conics, covars2d, depths, cnt, tile_grid, gathermask, tile_sum, tile_depths,
+        op.Init(means2d, opacity, conics, covars2d, depths, cnt, tile_grid, userWorkspace, tile_sum, tile_depths,
                 gauss_index, &tiling_data, &pipe);
         op.Process();
     }

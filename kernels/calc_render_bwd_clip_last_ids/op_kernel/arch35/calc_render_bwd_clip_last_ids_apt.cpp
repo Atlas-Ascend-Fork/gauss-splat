@@ -367,31 +367,43 @@ private:
     }
 
     // -----------------------------------------------------------------------
-    // Process(tileIdx) — per-tile orchestration (DESIGN-BRANCH-0.md §5.3)
+    // LaunchBwdVF — 按编译期 (HasBg, HasVAlpha, HasAlphaMax, HasGradAbs) 启动对应 VF 实例。
+    // 对应特性关闭时，BwdSimtPixel / MergeWarpPartials / ClearBatchAccumulator /
+    // ScatterGradient 内的分支与扩展 UB 步长在编译期完全消除，保持零开销。
+    // tFinal/vAlpha/alphaMax/gradAbs 指针按编译期开关构造。
     // -----------------------------------------------------------------------
-    // -----------------------------------------------------------------------
-    // LaunchBwdVF — 按编译期 (HasBg, HasVAlpha) 启动对应 VF 实例。
-    // 两路信号均关闭时，BwdSimtPixel 内的背景色 / alpha 梯度支路被完全消除，
-    // 非 mask 路径零开销。tFinal/vAlpha 指针按运行时状态在内部构造。
-    // -----------------------------------------------------------------------
-    template <bool HasBg, bool HasVAlpha>
+    template <bool HasBg, bool HasVAlpha, bool HasAlphaMax, bool HasGradAbs>
     __aicore__ inline void LaunchBwdVF()
     {
-        const bool needTFinal = (useBgColor_ == 1) || (calcVAlpha_ == 1);
-        __ubuf__ float *tFinalPtr = needTFinal ? (__ubuf__ float *)tFinalUb_.GetPhyAddr() : nullptr;
-        __ubuf__ float *vAlphaPtr = calcVAlpha_ ? (__ubuf__ float *)tmpReduceUb_.GetPhyAddr() : nullptr;
-        asc_vf_call<BwdSimtCompute<VF_THREADS, HasBg, HasVAlpha>>(
+        __ubuf__ float *tFinalPtr = (HasBg || HasVAlpha) ? (__ubuf__ float *)tFinalUb_.GetPhyAddr() : nullptr;
+        __ubuf__ float *vAlphaPtr = HasVAlpha ? (__ubuf__ float *)tmpReduceUb_.GetPhyAddr() : nullptr;
+        __gm__ float *alphaMaxPtr = HasAlphaMax ? (__gm__ float *)alphaMaxGm_.GetPhyAddr() : nullptr;
+        __gm__ float *gradAbsPtr = HasGradAbs ? (__gm__ float *)gradAbsGm_.GetPhyAddr() : nullptr;
+        asc_vf_call<BwdSimtCompute<VF_THREADS, HasBg, HasVAlpha, HasAlphaMax, HasGradAbs>>(
             dim3{VF_THREADS, 1, 1}, (__ubuf__ float *)tileCoordXUb_.GetPhyAddr(),
             (__ubuf__ float *)tileCoordYUb_.GetPhyAddr(), (__ubuf__ float *)gsAttrBatchUb_.GetPhyAddr(),
             (__ubuf__ float *)vColorDepthUb_.GetPhyAddr(), (__ubuf__ float *)lastCumsumUb_.GetPhyAddr(),
             (__ubuf__ float *)errorUb_.GetPhyAddr(), (__ubuf__ float *)cumsumBufUb_.GetPhyAddr(),
             (__ubuf__ int32_t *)lastIdsUb_.GetPhyAddr(), (__ubuf__ int64_t *)scalarParamsUb_.GetPhyAddr(),
             (__ubuf__ int64_t *)gsIdsBatchUb_.GetPhyAddr(), (__ubuf__ float *)bwdAccUb_.GetPhyAddr(),
-            (__gm__ float *)vGsGm_.GetPhyAddr(), (__gm__ float *)alphaMaxGm_.GetPhyAddr(),
-            (__gm__ float *)gradAbsGm_.GetPhyAddr(), (__ubuf__ float *)bgColorUb_.GetPhyAddr(), tFinalPtr, vAlphaPtr,
-            calcAlphaMax_, calcGradAbs_);
+            (__gm__ float *)vGsGm_.GetPhyAddr(), alphaMaxPtr, gradAbsPtr,
+            (__ubuf__ float *)bgColorUb_.GetPhyAddr(), tFinalPtr, vAlphaPtr);
     }
 
+    // 按实参顺序把运行期开关逐个追加到模板参数包，开关耗尽时调用上面的无参重载。
+    template <bool... Features, typename... Rest>
+    __aicore__ inline void LaunchBwdVF(bool enabled, Rest... rest)
+    {
+        if (enabled) {
+            LaunchBwdVF<Features..., true>(rest...);
+        } else {
+            LaunchBwdVF<Features..., false>(rest...);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Process(tileIdx) — per-tile orchestration (DESIGN-BRANCH-0.md §5.3)
+    // -----------------------------------------------------------------------
     __aicore__ inline void Process(int64_t tileIdx, int64_t tileBase)
     {
         // —— 1. tile gaussian range from the tile-offset segment
@@ -498,16 +510,7 @@ private:
             SetFlag<HardEvent::S_V>(evtSV_);
             WaitFlag<HardEvent::S_V>(evtSV_);
 
-            // 按 (useBgColor_, calcVAlpha_) 的 == 判定选择已编译好的 VF 实例。
-            if (useBgColor_ == 0 && calcVAlpha_ == 0) {
-                LaunchBwdVF<false, false>();
-            } else if (useBgColor_ == 0 && calcVAlpha_ == 1) {
-                LaunchBwdVF<false, true>();
-            } else if (useBgColor_ == 1 && calcVAlpha_ == 0) {
-                LaunchBwdVF<true, false>();
-            } else {
-                LaunchBwdVF<true, true>();
-            }
+            LaunchBwdVF(useBgColor_ != 0, calcVAlpha_, calcAlphaMax_, calcGradAbs_);
             PipeBarrier<PIPE_ALL>();                     // batch isolation: VF writes -> next batch MTE2 reads
             i = batchStart - 1;
             firstBatch = false;

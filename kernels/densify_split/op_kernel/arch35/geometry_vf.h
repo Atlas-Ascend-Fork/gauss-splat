@@ -218,9 +218,17 @@ __aicore__ inline void geometry_standard_split(DensifyGeometryRegs &r, __ubuf__ 
     geometry_load_noise_scale(r, tile, chunk, 11);
     geometry_rot_delta<0>(r);
     geometry_store_plus(r, tile, out, chunk, 0, 0);
-    geometry_load_noise_scale(r, tile, chunk, 14);
     geometry_rot_delta<1>(r);
+    geometry_store_plus(r, tile, out, chunk, 1, 0);
+    geometry_rot_delta<2>(r);
+    geometry_store_plus(r, tile, out, chunk, 2, 0);
+    geometry_load_noise_scale(r, tile, chunk, 14);
+    geometry_rot_delta<0>(r);
     geometry_store_plus(r, tile, out, chunk, 0, 3);
+    geometry_rot_delta<1>(r);
+    geometry_store_plus(r, tile, out, chunk, 1, 3);
+    geometry_rot_delta<2>(r);
+    geometry_store_plus(r, tile, out, chunk, 2, 3);
     geometry_scale_s(r, 0.625f);
 }
 

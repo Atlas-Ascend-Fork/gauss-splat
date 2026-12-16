@@ -11,6 +11,7 @@
 #include "register/op_def_registry.h"
 #include "spherical_harmonics_bwd_tiling.h"
 #include "tiling/platform/platform_ascendc.h"
+#include "sh_degree.h"
 
 namespace {
 static constexpr int32_t RESERVED_WORKSPACE_SIZE = 32 * 1024 * 1024;
@@ -40,7 +41,11 @@ static const int64_t DEGREE_THREE = 3;
 namespace optiling {
 static ge::graphStatus Tiling4SphericalHarmonicsBwd(gert::TilingContext *context)
 {
-    auto platformInfo = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    auto platform = context->GetPlatformInfo();
+    if (platform == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    auto platformInfo = platform_ascendc::PlatformAscendC(platform);
     int64_t maxCoreNum = platformInfo.GetCoreNumAiv();
     uint64_t ubSize;
     platformInfo.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
@@ -65,7 +70,17 @@ static ge::graphStatus Tiling4SphericalHarmonicsBwd(gert::TilingContext *context
     tiling.set_gaussNum(gaussNum);
 
     const gert::RuntimeAttrs *attrs = context->GetAttrs();
-    int64_t degree = *(attrs->GetAttrPointer<int32_t>(0));
+    if (attrs == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const int32_t *degreePtr = attrs->GetAttrPointer<int32_t>(0);
+    if (degreePtr == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    int64_t degree = *degreePtr;
+    if (!gsplat_sh::CheckDegree(context->GetNodeName(), degree)) {
+        return ge::GRAPH_FAILED;
+    }
     if (K != (degree + 1) * (degree + 1)) {
         return ge::GRAPH_FAILED;
     }

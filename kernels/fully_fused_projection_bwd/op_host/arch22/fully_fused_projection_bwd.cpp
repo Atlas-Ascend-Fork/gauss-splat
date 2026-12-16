@@ -25,6 +25,8 @@ const int64_t COMPENSATIONS_PTR_INDEX = 12;
 const int64_t BATCH_SIZE_INDEX = 0;
 const int64_t CAMERA_NUM_INDEX = 1;
 const int64_t GAUSSIAN_NUM_INDEX = 2;
+const int64_t MEANS_DIM = 3;
+const int64_t CONICS_DIM = 4;
 
 const int64_t UB_MAX_GAUSSIAN = 480;
 } // namespace
@@ -32,7 +34,11 @@ const int64_t UB_MAX_GAUSSIAN = 480;
 namespace optiling {
 static ge::graphStatus TilingFunc(gert::TilingContext *context)
 {
-    auto platformInfo = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    auto platform = context->GetPlatformInfo();
+    if (platform == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    auto platformInfo = platform_ascendc::PlatformAscendC(platform);
     int64_t maxCoreNum = platformInfo.GetCoreNumAiv();
     uint64_t ubSize;
     platformInfo.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
@@ -41,6 +47,13 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     const gert::StorageShape *meansShape = context->GetInputShape(MEANS_PTR_INDEX);
     const gert::StorageShape *conicsShape = context->GetInputShape(CONICS_PTR_INDEX);
+    if (meansShape == nullptr || conicsShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    if (meansShape->GetStorageShape().GetDimNum() != MEANS_DIM ||
+        conicsShape->GetStorageShape().GetDimNum() != CONICS_DIM) {
+        return ge::GRAPH_FAILED;
+    }
     FullyFusedProjectionBwdTilingData tiling;
     int64_t hasCompensations = 0;
     if (compensationsDesc != nullptr) {
@@ -84,8 +97,16 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     tiling.set_lastcoreNum(lastblockLength);
 
     const gert::RuntimeAttrs *attrs = context->GetAttrs();
-    int64_t width = *(attrs->GetAttrPointer<int32_t>(0));
-    int64_t height = *(attrs->GetAttrPointer<int32_t>(1));
+    if (attrs == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const int32_t *widthPtr = attrs->GetAttrPointer<int32_t>(0);
+    const int32_t *heightPtr = attrs->GetAttrPointer<int32_t>(1);
+    if (widthPtr == nullptr || heightPtr == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    int64_t width = *widthPtr;
+    int64_t height = *heightPtr;
     tiling.set_width(width);
     tiling.set_height(height);
 

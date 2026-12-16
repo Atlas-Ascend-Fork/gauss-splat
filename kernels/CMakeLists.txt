@@ -95,7 +95,8 @@ if(BUILD_STAGE EQUAL 0)
   add_library(ascend_all_ops SHARED ${ASCEND_HOST_SRC})
   target_compile_options(ascend_all_ops PRIVATE -g -fPIC -std=c++11
                                                 -D_GLIBCXX_USE_CXX11_ABI=0)
-  target_include_directories(ascend_all_ops PRIVATE ${CANN_INCLUDE_PATH})
+  target_include_directories(ascend_all_ops PRIVATE ${CANN_INCLUDE_PATH}
+                                                    ${CMAKE_CURRENT_SOURCE_DIR}/common)
   target_link_libraries(ascend_all_ops PRIVATE intf_pub exe_graph register
                                                  tiling_api ascendcl)
   add_custom_command(
@@ -132,6 +133,7 @@ elseif(BUILD_STAGE EQUAL 1)
   add_library(cust_optiling SHARED ${ASCEND_HOST_SRC})
   target_compile_definitions(cust_optiling PRIVATE OP_TILING_LIB)
   target_compile_options(cust_optiling PRIVATE -fvisibility=hidden)
+  target_include_directories(cust_optiling PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common)
   target_link_libraries(
     cust_optiling
     PRIVATE intf_pub

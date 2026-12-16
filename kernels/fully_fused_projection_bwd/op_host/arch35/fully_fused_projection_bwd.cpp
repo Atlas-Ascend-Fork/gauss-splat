@@ -37,6 +37,8 @@ static const int64_t DL_DSIGMA_PTR_INDEX = 9;
 static const int64_t DIM_0 = 0;
 static const int64_t DIM_1 = 1;
 static const int64_t DIM_2 = 2;
+static const int64_t MEANS_DIM = 3;
+static const int64_t FILTER_DIM = 3;
 
 static const uint32_t SF_MAX_ALPHA_GRAD_ABS_OUTPUT = (1 << 3);
 static const uint32_t SF_CAMERA_GRAD = (1 << 4);
@@ -48,7 +50,11 @@ namespace optiling {
 static ge::graphStatus TilingFunc(gert::TilingContext* context)
 {
     // set block size
-    auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    auto platform = context->GetPlatformInfo();
+    if (platform == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platform);
     const uint32_t vecCoreNum = ascendcPlatform.GetCoreNumAiv();
     if (vecCoreNum == 0) return ge::GRAPH_FAILED;
     context->SetBlockDim(vecCoreNum);
@@ -56,6 +62,9 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
 
     FullyFusedProjectionBwdTilingData tiling;
     auto attrs = context->GetAttrs();
+    if (attrs == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
     // always const attributes.
     tiling.set_scalar_one(1);
     tiling.set_feature2(2);
@@ -70,6 +79,10 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     if (meansShape == nullptr || filterShape == nullptr) {
         return ge::GRAPH_FAILED;
     }
+    if (meansShape->GetStorageShape().GetDimNum() != MEANS_DIM ||
+        filterShape->GetStorageShape().GetDimNum() != FILTER_DIM) {
+        return ge::GRAPH_FAILED;
+    }
     int32_t slice_count = meansShape->GetStorageShape().GetDim(DIM_0);
     int32_t gaussian_num = meansShape->GetStorageShape().GetDim(DIM_2);
     int32_t batch_count = filterShape->GetStorageShape().GetDim(DIM_0);
@@ -80,11 +93,19 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     tiling.set_camera_count(camera_count);
 
     // new attributes
-    int32_t width = *(attrs->GetAttrPointer<int32_t>(WIDTH_INDEX));
-    int32_t height = *(attrs->GetAttrPointer<int32_t>(HEIGHT_INDEX));
-    int32_t max_compact_count = *(attrs->GetAttrPointer<int32_t>(MAX_COMPACT_COUNT_INDEX));
+    const int32_t *widthPtr = attrs->GetAttrPointer<int32_t>(WIDTH_INDEX);
+    const int32_t *heightPtr = attrs->GetAttrPointer<int32_t>(HEIGHT_INDEX);
+    const int32_t *maxCompactCountPtr = attrs->GetAttrPointer<int32_t>(MAX_COMPACT_COUNT_INDEX);
+    const int32_t *supportFeaturesPtr = attrs->GetAttrPointer<int32_t>(SUPPORT_FEATURES_INDEX);
+    if (widthPtr == nullptr || heightPtr == nullptr || maxCompactCountPtr == nullptr ||
+        supportFeaturesPtr == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    int32_t width = *widthPtr;
+    int32_t height = *heightPtr;
+    int32_t max_compact_count = *maxCompactCountPtr;
     int32_t chunk_stride = std::max(1, (max_compact_count + 63) / 64);
-    int32_t support_features = *(attrs->GetAttrPointer<int32_t>(SUPPORT_FEATURES_INDEX));
+    int32_t support_features = *supportFeaturesPtr;
     bool max_alpha_abs_grad_output = ((support_features & SF_MAX_ALPHA_GRAD_ABS_OUTPUT) != 0);
     // Pose-refine (bit4) signal output contract, mirroring
     // calc_render_bwd_clip_last_ids: the disabled bit may pass an empty ({0})

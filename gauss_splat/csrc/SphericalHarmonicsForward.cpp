@@ -32,6 +32,7 @@ at::Tensor spherical_harmonics_forward(at::Tensor& dirs, at::Tensor& coeffs, int
     TORCH_CHECK(coeffs.dim() == 4, "coeffs's dim should be 4.");
 
     // Pure channel-first op: dirs [B,3,N], coeffs [B,K,3,N].
+    TORCH_CHECK(degrees_to_use >= 0 && degrees_to_use <= 4, "degrees_to_use must be in [0, 4].");
     uint32_t coeffsNum = coeffs.sizes()[1];
     if ((degrees_to_use + 1) * (degrees_to_use + 1) > coeffsNum) {
         AT_ERROR("Coeffs doesn't provide enough spherical harmonics bases functions to compute spherical harmonics.");
@@ -44,6 +45,8 @@ at::Tensor spherical_harmonics_forward(at::Tensor& dirs, at::Tensor& coeffs, int
         "The second dimension of Dirs Tensor Must be 3.");
     TORCH_CHECK(coeffs.sizes()[2] == SH_TAIL_DIM,
         "The third dimension of Coeffs Tensor Must be 3.");
+    TORCH_CHECK(coeffs.sizes()[0] == batchSize, "dirs and coeffs batch size mismatch.");
+    TORCH_CHECK(coeffs.sizes()[3] == gaussianNum, "dirs and coeffs gaussian count mismatch.");
 
     at::Tensor output = at::zeros({batchSize, SH_TAIL_DIM, gaussianNum},
                                   dirs.options().dtype(at::kFloat));

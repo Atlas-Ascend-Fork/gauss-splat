@@ -10,6 +10,7 @@
 #include "register/op_def_registry.h"
 #include "spherical_harmonics_bwd_tiling.h"
 #include "tiling/platform/platform_ascendc.h"
+#include "sh_degree.h"
 
 namespace {
 static constexpr int32_t RESERVED_WORKSPACE_SIZE = 32 * 1024 * 1024;
@@ -37,7 +38,6 @@ static const int64_t DEGREE_ZERO = 0;
 static const int64_t DEGREE_ONE = 1;
 static const int64_t DEGREE_TWO = 2;
 static const int64_t DEGREE_THREE = 3;
-static const int64_t DEGREE_FOUR = 4;
 static const int64_t MIN_CHANNEL_NUM = 1;
 static const int64_t MAX_CHANNEL_NUM = 4;
 // Degree-0 small-workload grid: derive needCoreNum from a per-core minimum work
@@ -55,7 +55,11 @@ static const int64_t BATCH_MAX_N = 131072;
 namespace optiling {
 static ge::graphStatus Tiling4SphericalHarmonicsBwd(gert::TilingContext *context)
 {
-    auto platformInfo = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    auto platform = context->GetPlatformInfo();
+    if (platform == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    auto platformInfo = platform_ascendc::PlatformAscendC(platform);
     int64_t maxCoreNum = platformInfo.GetCoreNumAiv();
     uint64_t ubSize;
     platformInfo.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
@@ -99,7 +103,7 @@ static ge::graphStatus Tiling4SphericalHarmonicsBwd(gert::TilingContext *context
         return ge::GRAPH_FAILED;
     }
     int64_t degree = *(attrs->GetAttrPointer<int32_t>(0));
-    if (degree < DEGREE_ZERO || degree > DEGREE_FOUR || K != (degree + 1) * (degree + 1)) {
+    if (!gsplat_sh::CheckDegree(context->GetNodeName(), degree) || K != (degree + 1) * (degree + 1)) {
         return ge::GRAPH_FAILED;
     }
 

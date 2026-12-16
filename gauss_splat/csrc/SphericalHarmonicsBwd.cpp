@@ -38,14 +38,19 @@ std::tuple<at::Tensor, at::Tensor> spherical_harmonics_bwd(at::Tensor &dirs, at:
     TORCH_CHECK(v_colors.dim() == VCOLORS_DIM, "v_colors's dim should be 3.");
 
     // Pure channel-first op: dirs [B,3,N], coeffs [B,K,3,N], v_colors [B,3,N].
-    int64_t batchSize = coeffs.sizes()[B_IDX];
+    int64_t batchSize = dirs.sizes()[B_IDX];
     int64_t coeffsNum = coeffs.sizes()[1];
-    int64_t gaussianNum = coeffs.sizes()[3];
+    int64_t gaussianNum = dirs.sizes()[2];
 
+    TORCH_CHECK(degree >= 0 && degree <= 4, "invalid degree.");
     TORCH_CHECK(coeffsNum == (degree + 1) * (degree + 1), "invalid degree.");
     TORCH_CHECK(dirs.sizes()[1] == DIRS_ELEMENT, "dirs's second dim should be 3.");
     TORCH_CHECK(coeffs.sizes()[2] == COEFFS_ELEMENT, "coeffs's third dim should be 3.");
     TORCH_CHECK(v_colors.sizes()[VCOLORS_IDX] == VCOLORS_ELEMENT, "v_colors's second dim should be 3.");
+    TORCH_CHECK(coeffs.sizes()[0] == batchSize, "dirs and coeffs batch size mismatch.");
+    TORCH_CHECK(coeffs.sizes()[3] == gaussianNum, "dirs and coeffs gaussian count mismatch.");
+    TORCH_CHECK(v_colors.sizes()[0] == batchSize, "dirs and v_colors batch size mismatch.");
+    TORCH_CHECK(v_colors.sizes()[2] == gaussianNum, "dirs and v_colors gaussian count mismatch.");
 
     at::Tensor v_dirs = at::zeros({batchSize, DIRS_DIM, gaussianNum}, dirs.options().dtype(at::kFloat)).contiguous();
     at::Tensor v_coeffs = at::zeros({batchSize, coeffsNum, COEFFS_ELEMENT, gaussianNum},

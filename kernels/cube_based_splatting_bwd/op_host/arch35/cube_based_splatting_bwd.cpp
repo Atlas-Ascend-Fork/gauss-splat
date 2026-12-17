@@ -36,6 +36,9 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     SET_ATTR_TO_TILING(render_channel_num_plus_one, int32_t, 12);
     SET_ATTR_TO_TILING(accuracy_backward, int32_t, 13);
     SET_ATTR_TO_TILING(weight_background, float, 14);
+    // v_alpha 为 OPTIONAL 输入（索引 12）：仅在 alpha 进入 loss 时下发。
+    int32_t use_alpha_grad = (context->GetOptionalInputShape(12) != nullptr) ? 1 : 0;
+    tiling.set_use_alpha_grad(use_alpha_grad);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
 
@@ -69,7 +72,7 @@ static ge::graphStatus InferShape(gert::InferShapeContext* context)
     gert::Shape* d_gs_shape = context->GetOutputShape(0);
     d_gs_shape->AppendDim(batch_size);
     d_gs_shape->AppendDim(camera_num);
-    d_gs_shape->AppendDim(10);
+    d_gs_shape->AppendDim(render_channel_num + 6);
     d_gs_shape->AppendDim(gauss_num);
     gert::Shape* d_opacity_shape = context->GetOutputShape(1);
     d_opacity_shape->AppendDim(batch_size);
@@ -90,6 +93,8 @@ static ge::graphStatus InferShape(gert::InferShapeContext* context)
     grad_abs_out_shape->AppendDim(camera_num);
     grad_abs_out_shape->AppendDim(2);
     grad_abs_out_shape->AppendDim(gauss_num);
+    gert::Shape* d_weight_background_shape = context->GetOutputShape(5);
+    d_weight_background_shape->AppendDim(1);
     return GRAPH_SUCCESS;
 }
 
@@ -100,6 +105,7 @@ static ge::graphStatus InferDataType(gert::InferDataTypeContext* context)
     context->SetOutputDataType(2, ge::DT_FLOAT);
     context->SetOutputDataType(3, ge::DT_FLOAT);
     context->SetOutputDataType(4, ge::DT_FLOAT);
+    context->SetOutputDataType(5, ge::DT_FLOAT);
     return GRAPH_SUCCESS;
 }
 }
@@ -169,6 +175,11 @@ public:
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
+        this->Input("v_alpha")
+            .ParamType(OPTIONAL)
+            .DataType({ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND});
         this->Output("d_gs")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
@@ -190,6 +201,11 @@ public:
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
         this->Output("grad_abs_out")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("d_weight_background")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})

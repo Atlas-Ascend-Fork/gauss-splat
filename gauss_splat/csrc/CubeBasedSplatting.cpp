@@ -140,7 +140,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> cube_based_splatting_stage1(at::T
     return std::tie(unsort_gather_gauss_idx, sort_gather_tilekey_depth, sort_indices);
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> cube_based_splatting_stage2(at::Tensor& means2d, at::Tensor& opacity, at::Tensor& vi, at::Tensor& conics, \
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> cube_based_splatting_stage2(at::Tensor& means2d, at::Tensor& opacity, at::Tensor& vi, at::Tensor& conics, \
                                                                at::Tensor& colors, at::Tensor& depths, \
                                                                at::Tensor& sort_gather_tilekey_depth, \
                                                                at::Tensor& unsort_gather_gauss_idx, \
@@ -197,15 +197,17 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     at::Tensor unnorm_render_result = at::empty({batch_size, camera_num, num_tile, 16, pixel_num_per_tile}, sort_gather_tilekey_depth.options().dtype(at::kFloat));
     at::Tensor render_result = at::empty({batch_size, camera_num, num_tile, 4, pixel_num_per_tile}, sort_gather_tilekey_depth.options().dtype(at::kFloat));
     at::Tensor render_weight = at::empty({batch_size, camera_num, num_tile, 1, pixel_num_per_tile}, sort_gather_tilekey_depth.options().dtype(at::kFloat));
+    // alpha 一等输出：[B,C,T,1,P]，空 tile / 未写区域保持 0。
+    at::Tensor render_alpha = at::zeros({batch_size, camera_num, num_tile, 1, pixel_num_per_tile}, sort_gather_tilekey_depth.options().dtype(at::kFloat));
     double weight_background_double = static_cast<double>(weight_background);
-    EXEC_NPU_CMD(aclnnCubeBasedSplattingCube, means2d, opacity, vi, conics, colors, depths, sort_gather_tilekey_depth, unsort_gather_gauss_idx, sort_indices, lb_sched, tile_grid, bg_color, batch_size, camera_num, num_tile, gauss_num, tile_size, color_dims, total_gauss_per_tiles, opacity_dim, conics_dim, lb_sched_dim, block_dim, pixel_num_per_tile, weight_background_double, sort_gather_gauss_idx, tile_gs_num, tile_gs_start_pos, unnorm_render_result, render_result, render_weight, gs_duplicated_features, gs_duplicated_rgbd);
+    EXEC_NPU_CMD(aclnnCubeBasedSplattingCube, means2d, opacity, vi, conics, colors, depths, sort_gather_tilekey_depth, unsort_gather_gauss_idx, sort_indices, lb_sched, tile_grid, bg_color, batch_size, camera_num, num_tile, gauss_num, tile_size, color_dims, total_gauss_per_tiles, opacity_dim, conics_dim, lb_sched_dim, block_dim, pixel_num_per_tile, weight_background_double, sort_gather_gauss_idx, tile_gs_num, tile_gs_start_pos, unnorm_render_result, render_result, render_weight, render_alpha, gs_duplicated_features, gs_duplicated_rgbd);
 
-    return std::tie(sort_gather_gauss_idx, tile_gs_num, tile_gs_start_pos, unnorm_render_result, render_result, render_weight, gs_duplicated_features, gs_duplicated_rgbd);
+    return std::tie(sort_gather_gauss_idx, tile_gs_num, tile_gs_start_pos, unnorm_render_result, render_result, render_weight, render_alpha, gs_duplicated_features, gs_duplicated_rgbd);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> cube_based_splatting_bwd(at::Tensor& d_color_norm, at::Tensor& render_color, 
                      at::Tensor& gs_duplicated_features, at::Tensor& gs_duplicated_rgbd, at::Tensor& tile_gs_num, at::Tensor& tile_gs_start_pos, at::Tensor& sort_gather_gauss_idx, at::Tensor& sort_gather_tilekey_depth,
-                     at::Tensor& lb_sched, at::Tensor& v_weight, at::Tensor& bg_color, at::Tensor& opacity, at::Tensor& vi, int32_t tile_size, int32_t render_channel_num, int32_t use_weight_loss, int32_t block_dim, int32_t gaussian_num, float weight_background, int32_t accuracy_backward,
+                     at::Tensor& lb_sched, at::Tensor& v_weight, at::Tensor& bg_color, at::Tensor& opacity, at::Tensor& vi, const c10::optional<at::Tensor>& v_alpha, int32_t tile_size, int32_t render_channel_num, int32_t use_weight_loss, int32_t block_dim, int32_t gaussian_num, float weight_background, int32_t accuracy_backward,
                      at::Tensor& d_gs, at::Tensor& d_opacity, at::Tensor& d_vi, at::Tensor& alpha_max_out, at::Tensor& grad_abs_out) {
     TORCH_CHECK(torch_npu::utils::is_npu(d_color_norm), "d_color_norm must be NPU tensor");
     TORCH_CHECK(torch_npu::utils::is_npu(render_color), "render_color must be NPU tensor");
@@ -263,10 +265,24 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> cube_based_splatting_
     int lb_sched_dim = block_dim + num_tile; // cube core * 2 + numtile in here!
     int render_channel_num_plus_one = render_channel_num + 1;
 
+    // v_alpha（可选，索引 12）：dL/dalpha，元素数与 v_weight 一致（[B,C,T,1,P]）。
+    // kernel 按稠密裸指针读取，因此必须 contiguous；缺失时走 use_alpha_grad=0 零开销路径。
+    c10::optional<at::Tensor> v_alpha_contig;
+    if (v_alpha.has_value() && v_alpha->defined()) {
+        TORCH_CHECK(torch_npu::utils::is_npu(*v_alpha), "v_alpha must be NPU tensor");
+        TORCH_CHECK(v_alpha->scalar_type() == at::kFloat,
+            "v_alpha: kFloat tensor expected but got a tensor with dtype: ", v_alpha->scalar_type());
+        TORCH_CHECK(v_alpha->numel() == v_weight.numel(),
+            "v_alpha must have the same element count as v_weight (", v_weight.numel(),
+            "), got ", v_alpha->numel());
+        v_alpha_contig = v_alpha->contiguous();
+    }
+
+    // dL/d(weight_background)：由 kernel 归约产出（标量），供可学习背景权重使用。
     at::Tensor d_weight_background = at::zeros({1}, sort_gather_tilekey_depth.options().dtype(at::kFloat));
     // at::Tensor grad_abs_out = at::zeros({batch_size, camera_num, 2, gaussian_num}, sort_gather_tilekey_depth.options().dtype(at::kFloat));
     double weight_background_double = static_cast<double>(weight_background);
     EXEC_NPU_CMD(aclnnCubeBasedSplattingBwd, d_color_norm, render_color, gs_duplicated_features, gs_duplicated_rgbd, 
-            tile_gs_num, tile_gs_start_pos, sort_gather_gauss_idx, lb_sched, v_weight, bg_color, opacity, vi, batch_size, camera_num, num_tile, gaussian_num, total_gauss_all_tiles, tile_size, render_channel_num, use_weight_loss, weight_dim, lb_sched_dim, block_dim, pixel_num_per_tile, render_channel_num_plus_one, accuracy_backward, weight_background_double, d_gs, d_opacity, d_vi, alpha_max_out, grad_abs_out);
+            tile_gs_num, tile_gs_start_pos, sort_gather_gauss_idx, lb_sched, v_weight, bg_color, opacity, vi, v_alpha_contig, batch_size, camera_num, num_tile, gaussian_num, total_gauss_all_tiles, tile_size, render_channel_num, use_weight_loss, weight_dim, lb_sched_dim, block_dim, pixel_num_per_tile, render_channel_num_plus_one, accuracy_backward, weight_background_double, d_gs, d_opacity, d_vi, alpha_max_out, grad_abs_out, d_weight_background);
     return std::tie(d_gs, d_opacity, d_vi, d_weight_background);
 }

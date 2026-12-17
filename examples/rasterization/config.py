@@ -14,7 +14,9 @@ from gsplat.strategy import ADCStrategy
 TILE_SIZE_3DGS = 32
 TILE_SIZE_CBS = 16
 INIT_OPA_3DGS = 0.1
-INIT_OPA_CBS = 1.0
+# CBS 可训练物体用 0.1：init_opacity=1.0 会让 torch.logit 取到 +inf，sigmoid 反向
+# 梯度恒为 0，opacity 永久冻结（alpha 也就无法被 mask 监督推动）。
+INIT_OPA_CBS = 0.1
 
 @dataclass
 class Config:

@@ -8,7 +8,7 @@
 #include "stage6_compute_final_gradients_acc_vf.h"
 #include "stage6_compute_final_gradients_vf.h"
 
-__aicore__ inline void cube_based_splatting_bwd_cube(GM_ADDR d_color_norm_, GM_ADDR render_color_, GM_ADDR gs_duplicated_features_, GM_ADDR gs_duplicated_rgbd_, GM_ADDR tile_gs_num_, GM_ADDR tile_gs_start_pos_, GM_ADDR sort_gather_gauss_idx_, GM_ADDR lb_sched_, GM_ADDR v_weight_, GM_ADDR bg_color_, GM_ADDR opacity_, GM_ADDR vi_, GM_ADDR d_gs_, GM_ADDR d_opacity_, GM_ADDR d_vi_, GM_ADDR alpha_max_out_, GM_ADDR grab_abs_out_, GM_ADDR workspace, int batch_size, int camera_num, int num_tile, int gauss_num, int total_gauss_all_tiles, int tile_size, int render_channel_num, int use_weight_loss, int weight_dim, int lb_sched_dim, int vector_core_num, int cal_pixel, int render_channel_num_plus_one, int accuracy_backward, float weight_background) {
+__aicore__ inline void cube_based_splatting_bwd_cube(GM_ADDR d_color_norm_, GM_ADDR render_color_, GM_ADDR gs_duplicated_features_, GM_ADDR gs_duplicated_rgbd_, GM_ADDR tile_gs_num_, GM_ADDR tile_gs_start_pos_, GM_ADDR sort_gather_gauss_idx_, GM_ADDR lb_sched_, GM_ADDR v_weight_, GM_ADDR bg_color_, GM_ADDR opacity_, GM_ADDR vi_, GM_ADDR v_alpha_, GM_ADDR d_gs_, GM_ADDR d_opacity_, GM_ADDR d_vi_, GM_ADDR alpha_max_out_, GM_ADDR grab_abs_out_, GM_ADDR d_weight_background_, GM_ADDR workspace, int batch_size, int camera_num, int num_tile, int gauss_num, int total_gauss_all_tiles, int tile_size, int render_channel_num, int use_weight_loss, int weight_dim, int lb_sched_dim, int vector_core_num, int cal_pixel, int render_channel_num_plus_one, int accuracy_backward, float weight_background, int use_alpha_grad) {
     TPipe pipe;
     TPipe* pipe_ptr = GetTPipePtr();
     int _offset = 0;

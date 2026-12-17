@@ -23,7 +23,8 @@ __simt_vf__ __launch_bounds__(512) inline void build_cbs_sorted_metadata(__gm__ 
         int gauss_idx = unsort_gather_gauss_idx[bc_offset + sort_indices[bc_offset + pos]];
         sort_gather_gauss_idx[bc_offset + pos] = gauss_idx;
         int tileId = sort_gather_tilekey_depth[bc_offset + pos];
-        if (tileId >= 0) {
+        // HARDEN：越界的 tileId / gauss_idx 会变成野 tile_grid、opacity、means2d 读（花屏/黑块）。
+        if (tileId >= 0 && tileId < num_tile && gauss_idx >= 0 && gauss_idx < gauss_num) {
             int dupl_offset = pos - invalid_prefix_num;
             float tileX = tile_grid[tileId * 2 + 1] + float_tile_size;
             float tileY = tile_grid[tileId * 2 + 0] + float_tile_size;

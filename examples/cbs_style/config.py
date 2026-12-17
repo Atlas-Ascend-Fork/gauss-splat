@@ -19,8 +19,8 @@ from cbs_style.strategy import CBSADCStrategy
 class CBSConfig(Arch35Config):
     """Config for the CBS (cube-based splatting) backend, A5/arch35 only.
 
-    CBS uses tile_size 16 and initial opacity 1.0 (fixed by the reference
-    pipeline); the densification recipe below is propagated into
+    CBS uses tile_size 16 and initial opacity 0.1 (a frozen-background
+    sphere keeps 0.9); the densification recipe below is propagated into
     `strategy` by `Config._apply_densify_to_strategy`, so the top-level
     defaults must match the CBS strategy defaults.
     """
@@ -43,8 +43,6 @@ class CBSConfig(Arch35Config):
             raise RuntimeError(
                 "CBS backend requires an A5 (arch35) build of gauss_splat: "
                 "gauss_splat.has_cbs_support() is False.")
-        if self.use_mask:
-            # cube_based_splatting has no alpha output, so the mask losses
-            # (which supervise the rendered alpha) cannot be computed.
-            raise RuntimeError("--use-mask is unsupported on the CBS backend")
+        # mask 监督可用：alpha 由 cube_based_splatting 直接输出（未 detach），
+        # dL/dalpha 在算子内按链式法则消费（dL/ddenom += v_alpha·wb/denom²）。
         super().check_sanity()

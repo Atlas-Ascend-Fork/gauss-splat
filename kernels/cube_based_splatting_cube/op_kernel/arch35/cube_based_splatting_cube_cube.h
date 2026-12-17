@@ -2,7 +2,7 @@
 #include "tensorutils.h"
 #include "process_cube_vf.h"
 
-__aicore__ inline void cube_based_splatting_cube_cube(GM_ADDR means2d_, GM_ADDR opacity_, GM_ADDR vi_, GM_ADDR conics_, GM_ADDR colors_, GM_ADDR depths_, GM_ADDR sort_gather_tilekey_depth_, GM_ADDR unsort_gather_gauss_idx_, GM_ADDR sort_indices_, GM_ADDR lb_sched_, GM_ADDR tile_grid_, GM_ADDR bg_color_, GM_ADDR sort_gather_gauss_idx_, GM_ADDR tile_gs_num_, GM_ADDR tile_gs_start_pos_, GM_ADDR unnorm_render_result_, GM_ADDR render_result_, GM_ADDR render_weight_, GM_ADDR gs_duplicated_features_, GM_ADDR gs_duplicated_rgbd_, GM_ADDR workspace, int batch_size, int camera_num, int num_tile, int gauss_num, int tile_size, int color_dims, int total_gauss_all_tiles, int opacity_dim, int conics_dim, int lb_sched_dim, int vector_core_num, int cal_pixel, float weight_background) {
+__aicore__ inline void cube_based_splatting_cube_cube(GM_ADDR means2d_, GM_ADDR opacity_, GM_ADDR vi_, GM_ADDR conics_, GM_ADDR colors_, GM_ADDR depths_, GM_ADDR sort_gather_tilekey_depth_, GM_ADDR unsort_gather_gauss_idx_, GM_ADDR sort_indices_, GM_ADDR lb_sched_, GM_ADDR tile_grid_, GM_ADDR bg_color_, GM_ADDR sort_gather_gauss_idx_, GM_ADDR tile_gs_num_, GM_ADDR tile_gs_start_pos_, GM_ADDR unnorm_render_result_, GM_ADDR render_result_, GM_ADDR render_weight_, GM_ADDR render_alpha_, GM_ADDR gs_duplicated_features_, GM_ADDR gs_duplicated_rgbd_, GM_ADDR workspace, int batch_size, int camera_num, int num_tile, int gauss_num, int tile_size, int color_dims, int total_gauss_all_tiles, int opacity_dim, int conics_dim, int lb_sched_dim, int vector_core_num, int cal_pixel, float weight_background) {
     TPipe pipe;
     TPipe* pipe_ptr = GetTPipePtr();
     int _offset = 0;
@@ -84,6 +84,13 @@ __aicore__ inline void cube_based_splatting_cube_cube(GM_ADDR means2d_, GM_ADDR 
             PipeBarrier<PIPE_ALL>();
             WAIT_VEC(0, PIPE_S);
             for (int _break_flag = 0; _break_flag < 9999; _break_flag += 1) {
+                WAIT_VEC(0, PIPE_S);
+                // pixel_feature 是 tile 无关常量：首次握手后立即上 L0B，不能拖到第一个非空 tile，
+                // 否则"开头为空"的 block 会把 prologue 的全零 L1 固定下来（整块渲成背景）。
+                if (pixel_feature_init_cube == 0) {
+                    pixel_feature_init_cube = (int) 1;
+                    L0NZ2ZN(pixel_feature_l0B, pixel_feature_l1, Align16B(6), cal_pixel, Align16B(6), cal_pixel);
+                }
                 if ((tile_num_1 > 0) && (gs_num_1 == 0)) {
                     gs_num_1 = (int) tile_gs_num[batch_idx * camera_num * num_tile + camera_idx * num_tile + tile_id_1].GetValue(0);
                 }
@@ -108,12 +115,7 @@ __aicore__ inline void cube_based_splatting_cube_cube(GM_ADDR means2d_, GM_ADDR 
                 } else {
                     atomicFlag2 = (int) 1;
                 }
-                WAIT_VEC(0, PIPE_S);
                 if ((tile_num_1 > 0) && (valid_gs_num_1_ceil > 0)) {
-                    if (pixel_feature_init_cube == 0) {
-                        pixel_feature_init_cube = (int) 1;
-                        L0NZ2ZN(pixel_feature_l0B, pixel_feature_l1, Align16B(6), cal_pixel, Align16B(6), cal_pixel);
-                    }
                     remain_gs = (int) 96;
                     for (int m = 0; m < valid_gs_num_1; m += 96) {
                         if ((-m + valid_gs_num_1) < 96) {
@@ -153,10 +155,6 @@ __aicore__ inline void cube_based_splatting_cube_cube(GM_ADDR means2d_, GM_ADDR 
                     }
                 }
                 if ((tile_num_2 > 0) && (valid_gs_num_2_ceil > 0)) {
-                    if (pixel_feature_init_cube == 0) {
-                        pixel_feature_init_cube = (int) 1;
-                        L0NZ2ZN(pixel_feature_l0B, pixel_feature_l1, Align16B(6), cal_pixel, Align16B(6), cal_pixel);
-                    }
                     remain_gs = (int) 96;
                     for (int m_1 = 0; m_1 < valid_gs_num_2; m_1 += 96) {
                         if ((-m_1 + valid_gs_num_2) < 96) {

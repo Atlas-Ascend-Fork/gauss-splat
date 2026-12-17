@@ -736,7 +736,7 @@ class Rasterizer:
         # Culling / backward flags follow the CBS reference pipeline: polynomial
         # culling with the fixed threshold (use_tightest_culling=False) and the
         # approximate backward (use_approximate_bwd=True).
-        render_result, weight = cube_based_splatting(
+        render_result, weight, alpha_tile = cube_based_splatting(
             means2d,
             opacities.unsqueeze(2),
             vi_culling.unsqueeze(2),
@@ -772,6 +772,8 @@ class Rasterizer:
 
         render = self._cbs_tile2image(render_result, B, C, height, width)[0]   # [B, H, W, 4]
         weight_image = self._cbs_tile2image(weight, B, C, height, width)[0]
+        # alpha 一等输出：[B,C,T,1,P] -> [B,H,W,1]（未 detach，供 mask 监督反传）。
+        render_alphas = self._cbs_tile2image(alpha_tile, B, C, height, width)[0]
         render_colors = render[..., :3]
         render_depths = render[..., 3:4]
 
@@ -794,7 +796,7 @@ class Rasterizer:
             "grad_abs": rast_ctx.grad_abs,
             "weight": weight_image,
         }
-        return render_colors, render_depths, None, meta
+        return render_colors, render_depths, render_alphas, meta
 
     def _sample_tiles(self, tile_sums_3d, tile_sample_ratio):
         # Tile-overlap sampling: keep a rotating subset of tiles per step.

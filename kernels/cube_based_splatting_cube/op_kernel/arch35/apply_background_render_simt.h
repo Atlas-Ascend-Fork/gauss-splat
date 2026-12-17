@@ -1,6 +1,6 @@
 #pragma once
 
-__simt_vf__ __launch_bounds__(1024) inline void apply_background_render_simt(__gm__ float* unnorm_render_result, __gm__ float* render_result, __gm__ float* render_weight, __gm__ int* tile_gs_num, __gm__ float* bg_color, float weight_background, int vec_idx, int vec_num, int batch_size, int camera_num, int num_tile, int cal_pixel, int color_dims){
+__simt_vf__ __launch_bounds__(1024) inline void apply_background_render_simt(__gm__ float* unnorm_render_result, __gm__ float* render_result, __gm__ float* render_weight, __gm__ float* render_alpha, __gm__ int* tile_gs_num, __gm__ float* bg_color, float weight_background, int vec_idx, int vec_num, int batch_size, int camera_num, int num_tile, int cal_pixel, int color_dims){
     int stride = Simt::GetThreadNum<0>() * vec_num;
     int total_pixel = batch_size * camera_num * num_tile * cal_pixel;
     int input_weight_channel = color_dims + 1;
@@ -26,6 +26,7 @@ __simt_vf__ __launch_bounds__(1024) inline void apply_background_render_simt(__g
                 render_result[output_base + cidx * cal_pixel] = 0.0f;
             }
             render_weight[flat_idx] = 0.0f;
+            render_alpha[flat_idx] = 0.0f;
         } else {
             denom = unnorm_render_result[input_base + input_weight_channel * cal_pixel] + weight_background;
             if (denom == 0.0f) {
@@ -38,6 +39,8 @@ __simt_vf__ __launch_bounds__(1024) inline void apply_background_render_simt(__g
                 render_result[output_base + cidx * cal_pixel] = unnorm_render_result[input_base + cidx * cal_pixel] / denom;
             }
             render_weight[flat_idx] = denom;
+            // alpha = 1 - wb/denom = (denom - wb)/denom
+            render_alpha[flat_idx] = (denom - weight_background) / denom;
         }
     }
 }

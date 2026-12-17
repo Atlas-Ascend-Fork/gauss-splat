@@ -17,6 +17,7 @@ BEGIN_TILING_DATA_DEF(CubeBasedSplattingBwdTilingData)
   TILING_DATA_FIELD_DEF(int32_t, render_channel_num_plus_one);
   TILING_DATA_FIELD_DEF(int32_t, accuracy_backward);
   TILING_DATA_FIELD_DEF(float, weight_background);
+  TILING_DATA_FIELD_DEF(int32_t, use_alpha_grad);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(CubeBasedSplattingBwd, CubeBasedSplattingBwdTilingData)

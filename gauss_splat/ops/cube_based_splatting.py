@@ -146,7 +146,7 @@ class CubeBasedSplatting(Function):
 
         # bg_color = torch.zeros(3, dtype=torch.float, device=means2d.device)
 
-        sort_gather_gauss_idx, tile_gs_num, tile_gs_start_pos, unnorm_render_result, render_result, render_weight, gs_duplicated_features, gs_duplicated_rgbd = _C.cube_based_splatting_stage2(
+        sort_gather_gauss_idx, tile_gs_num, tile_gs_start_pos, unnorm_render_result, render_result, render_weight, render_alpha, gs_duplicated_features, gs_duplicated_rgbd = _C.cube_based_splatting_stage2(
             means2d,
             opacity,
             vi,
@@ -214,11 +214,13 @@ class CubeBasedSplatting(Function):
         else:
             ctx.accuracy_backward = 1
 
-        return render_result, render_weight
+        return render_result, render_weight, render_alpha
 
     @staticmethod
     def backward(ctx, *v_args):
-        v_color, v_weight = v_args
+        v_color, v_weight = v_args[0], v_args[1]
+        # v_alpha（dL/dalpha）：仅当 alpha 进入 loss 时非 None；None 时走零开销路径。
+        v_alpha = v_args[2] if len(v_args) > 2 else None
 
         v_color = v_color.contiguous()
 
@@ -259,12 +261,14 @@ class CubeBasedSplatting(Function):
         d_vi = torch.zeros(b_shape, dtype=torch.float32, device=v_color.device)
         weight_background = ctx.weight_background
 
+        if v_alpha is not None:
+            v_alpha = v_alpha.contiguous()
         # kernel splits dL/dalpha into dL/dopacity (=v_alpha·vi) and dL/dvi (=v_alpha·opacity)
         v_gs, d_opacity, d_vi, d_weight_background = _C.cube_based_splatting_bwd(
             v_color, unnorm_render_result, gs_duplicated_features,
             gs_duplicated_rgbd, tile_gs_num, tile_gs_start_pos, sort_gather_gauss_idx,
             sort_gather_tilekey_depth, lb_sched, v_weight, bg_color, ctx.opacity, ctx.vi,
-            tile_size, render_channel_num, int(ctx.use_weight_loss), int(block_dim),
+            v_alpha, tile_size, render_channel_num, int(ctx.use_weight_loss), int(block_dim),
             ctx.gauss_num, weight_background, ctx.accuracy_backward,
             d_gs, d_opacity, d_vi, alpha_max_out, ctx.grad_abs,
         )

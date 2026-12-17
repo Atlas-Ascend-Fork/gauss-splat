@@ -95,12 +95,18 @@ static ge::graphStatus InferShape(gert::InferShapeContext* context)
     render_weight_shape->AppendDim(num_tile);
     render_weight_shape->AppendDim(opacity_dim);
     render_weight_shape->AppendDim(cal_pixel);
-    gert::Shape* gs_duplicated_features_shape = context->GetOutputShape(6);
+    gert::Shape* render_alpha_shape = context->GetOutputShape(6);
+    render_alpha_shape->AppendDim(batch_size);
+    render_alpha_shape->AppendDim(camera_num);
+    render_alpha_shape->AppendDim(num_tile);
+    render_alpha_shape->AppendDim(opacity_dim);
+    render_alpha_shape->AppendDim(cal_pixel);
+    gert::Shape* gs_duplicated_features_shape = context->GetOutputShape(7);
     gs_duplicated_features_shape->AppendDim(batch_size);
     gs_duplicated_features_shape->AppendDim(camera_num);
     gs_duplicated_features_shape->AppendDim(6);
     gs_duplicated_features_shape->AppendDim(total_gauss_all_tiles);
-    gert::Shape* gs_duplicated_rgbd_shape = context->GetOutputShape(7);
+    gert::Shape* gs_duplicated_rgbd_shape = context->GetOutputShape(8);
     gs_duplicated_rgbd_shape->AppendDim(batch_size);
     gs_duplicated_rgbd_shape->AppendDim(camera_num);
     gs_duplicated_rgbd_shape->AppendDim(5);
@@ -118,6 +124,7 @@ static ge::graphStatus InferDataType(gert::InferDataTypeContext* context)
     context->SetOutputDataType(5, ge::DT_FLOAT);
     context->SetOutputDataType(6, ge::DT_FLOAT);
     context->SetOutputDataType(7, ge::DT_FLOAT);
+    context->SetOutputDataType(8, ge::DT_FLOAT);
     return GRAPH_SUCCESS;
 }
 }
@@ -213,6 +220,11 @@ public:
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
         this->Output("render_weight")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND});
+        this->Output("render_alpha")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})

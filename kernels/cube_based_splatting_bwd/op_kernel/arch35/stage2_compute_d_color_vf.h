@@ -5,7 +5,7 @@
 static constexpr MicroAPI::CastTrait stage2_compute_d_color_vf_cfg_zero = { MicroAPI::RegLayout::ZERO, MicroAPI::SatMode::NO_SAT, MicroAPI::MaskMergeMode::ZEROING, RoundMode::CAST_RINT };
 #endif
 
-__aicore__ inline void stage2_compute_d_color_vf(__ubuf__ float* render_color_ub, __ubuf__ float* d_color_norm_ub, __ubuf__ float* v_weight_ub, __ubuf__ bfloat16_t* d_color_out, const float &weight_background, const int &cal_pixel, const int &render_channel_num, const int &use_weight_loss, const float &r, const float &g, const float &b){
+__aicore__ inline void stage2_compute_d_color_vf(__ubuf__ float* render_color_ub, __ubuf__ float* d_color_norm_ub, __ubuf__ float* v_weight_ub, __ubuf__ float* v_alpha_ub, __ubuf__ bfloat16_t* d_color_out, const float &weight_background, const int &cal_pixel, const int &render_channel_num, const int &use_weight_loss, const int &use_alpha_grad, const float &r, const float &g, const float &b){
     __VEC_SCOPE__
     {
         MicroAPI::MaskReg _tmp_maskreg_1 = MicroAPI::CreateMask<bfloat16_t, MicroAPI::MaskPattern::ALL>();
@@ -19,6 +19,7 @@ __aicore__ inline void stage2_compute_d_color_vf(__ubuf__ float* render_color_ub
         MicroAPI::RegTensor<float> denom_reg;
         MicroAPI::RegTensor<float> denom_square_reg;
         MicroAPI::RegTensor<float> v_weight_reg;
+        MicroAPI::RegTensor<float> v_alpha_reg;
         MicroAPI::RegTensor<float> dot_reg;
         MicroAPI::RegTensor<float> prod_regs[8];
         MicroAPI::MaskReg mask = MicroAPI::CreateMask<bfloat16_t, MicroAPI::MaskPattern::ALL>();
@@ -114,6 +115,13 @@ __aicore__ inline void stage2_compute_d_color_vf(__ubuf__ float* render_color_ub
             MicroAPI::Div(d_weight_reg, d_weight_reg, denom_square_reg, _tmp_maskreg_0);
             if (use_weight_loss != 0) {
                 MicroAPI::Add(d_weight_reg, d_weight_reg, v_weight_reg, _tmp_maskreg_0);
+            }
+            if (use_alpha_grad != 0) {
+                // alpha = 1 - wb/denom  =>  dL/ddenom += v_alpha * wb / denom^2
+                MicroAPI::LoadAlign<float, MicroAPI::LoadDist::DIST_NORM>(v_alpha_reg, v_alpha_ub + i);
+                MicroAPI::Muls(v_alpha_reg, v_alpha_reg, weight_background, _tmp_maskreg_0);
+                MicroAPI::Div(v_alpha_reg, v_alpha_reg, denom_square_reg, _tmp_maskreg_0);
+                MicroAPI::Add(d_weight_reg, d_weight_reg, v_alpha_reg, _tmp_maskreg_0);
             }
             MicroAPI::Cast<bfloat16_t, float, stage2_compute_d_color_vf_cfg_zero>(d_weight_bfloat16_reg, d_weight_reg, mask);
             MicroAPI::StoreAlign<bfloat16_t, MicroAPI::StoreDist::DIST_PACK_B32>(d_color_out + render_channel_num * cal_pixel + i, d_weight_bfloat16_reg, _tmp_maskreg_1);

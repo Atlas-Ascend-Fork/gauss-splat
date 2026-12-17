@@ -5,7 +5,7 @@
 #include "compute_pixel_feature.h"
 #include "apply_background_render_simt.h"
 
-__aicore__ inline void cube_based_splatting_cube_vec(GM_ADDR means2d_, GM_ADDR opacity_, GM_ADDR vi_, GM_ADDR conics_, GM_ADDR colors_, GM_ADDR depths_, GM_ADDR sort_gather_tilekey_depth_, GM_ADDR unsort_gather_gauss_idx_, GM_ADDR sort_indices_, GM_ADDR lb_sched_, GM_ADDR tile_grid_, GM_ADDR bg_color_, GM_ADDR sort_gather_gauss_idx_, GM_ADDR tile_gs_num_, GM_ADDR tile_gs_start_pos_, GM_ADDR unnorm_render_result_, GM_ADDR render_result_, GM_ADDR render_weight_, GM_ADDR gs_duplicated_features_, GM_ADDR gs_duplicated_rgbd_, GM_ADDR workspace, int batch_size, int camera_num, int num_tile, int gauss_num, int tile_size, int color_dims, int total_gauss_all_tiles, int opacity_dim, int conics_dim, int lb_sched_dim, int vector_core_num, int cal_pixel, float weight_background) {
+__aicore__ inline void cube_based_splatting_cube_vec(GM_ADDR means2d_, GM_ADDR opacity_, GM_ADDR vi_, GM_ADDR conics_, GM_ADDR colors_, GM_ADDR depths_, GM_ADDR sort_gather_tilekey_depth_, GM_ADDR unsort_gather_gauss_idx_, GM_ADDR sort_indices_, GM_ADDR lb_sched_, GM_ADDR tile_grid_, GM_ADDR bg_color_, GM_ADDR sort_gather_gauss_idx_, GM_ADDR tile_gs_num_, GM_ADDR tile_gs_start_pos_, GM_ADDR unnorm_render_result_, GM_ADDR render_result_, GM_ADDR render_weight_, GM_ADDR render_alpha_, GM_ADDR gs_duplicated_features_, GM_ADDR gs_duplicated_rgbd_, GM_ADDR workspace, int batch_size, int camera_num, int num_tile, int gauss_num, int tile_size, int color_dims, int total_gauss_all_tiles, int opacity_dim, int conics_dim, int lb_sched_dim, int vector_core_num, int cal_pixel, float weight_background) {
     TPipe pipe;
     TPipe* pipe_ptr = GetTPipePtr();
     int _offset = 0;
@@ -35,6 +35,7 @@ __aicore__ inline void cube_based_splatting_cube_vec(GM_ADDR means2d_, GM_ADDR o
     GlobalTensor<float> unnorm_render_result; unnorm_render_result.SetGlobalBuffer((__gm__ float*) unnorm_render_result_);
     GlobalTensor<float> render_result; render_result.SetGlobalBuffer((__gm__ float*) render_result_);
     GlobalTensor<float> render_weight; render_weight.SetGlobalBuffer((__gm__ float*) render_weight_);
+    GlobalTensor<float> render_alpha; render_alpha.SetGlobalBuffer((__gm__ float*) render_alpha_);
     GlobalTensor<float> gs_duplicated_features; gs_duplicated_features.SetGlobalBuffer((__gm__ float*) gs_duplicated_features_);
     GlobalTensor<float> gs_duplicated_rgbd; gs_duplicated_rgbd.SetGlobalBuffer((__gm__ float*) gs_duplicated_rgbd_);
     // pipe_ptr->Reset();
@@ -121,10 +122,19 @@ __aicore__ inline void cube_based_splatting_cube_vec(GM_ADDR means2d_, GM_ADDR o
                 valid_gs_num_another_core = (int) Min(gs_num_another_core, 1152);
                 gs_num_another_core = (int) gs_num_another_core - valid_gs_num_another_core;
                 WAIT_CUBE(1, PIPE_S);
+                // cube 会在 prologue 清零该 L1 区，必须在其后上载；且不能依赖"首个 tile 非空"，
+                // 否则开头为空的 block 会锁存全零 pixel_feature（16x16 纯背景）。
+                if (pixel_feature_init_vec == 0 && get_subblockid() == 0) {
+                    pixel_feature_init_vec = (int) 1;
+                    // UB->L1 走 MTE3：用 V->MTE3 事件保证 compute_pixel_feature 的 UB 写入可见。
+                    _tmp_sevent_ready_ubout_0.set();
+                    _tmp_sevent_ready_ubout_0.wait();
+                    UB2L1_ND2NZ(pixel_feature_l1, pixel_feature, Align16B(6), cal_pixel, 6, cal_pixel, cal_pixel);
+                }
                 if ((tile_num > 0) && (valid_gs_num_ceil > 0)) {
                     _tmp_devent_valid_ubin_1.wait();
                     GM2UBPAD(gs_attr_ub.get(cnt), gs_duplicated_features[batch_idx * camera_num * 6 * total_gauss_all_tiles + camera_idx * 6 * total_gauss_all_tiles + gs_sta_pos], 6, 4*valid_gs_num_ceil, 4*total_gauss_all_tiles - 4*valid_gs_num_ceil, ((1152 - valid_gs_num_ceil) / (8)));
-                    GM2UBPAD(gs_rgbd_ub.get(cnt), gs_duplicated_rgbd[batch_idx * camera_num * 5 * total_gauss_all_tiles + camera_idx * 5 * total_gauss_all_tiles + gs_sta_pos], color_dims + 1, 4*valid_gs_num_ceil, 4*total_gauss_all_tiles - 4*valid_gs_num_ceil, ((1152 - valid_gs_num_ceil) / (8)));
+                    GM2UBPAD(gs_rgbd_ub.get(cnt), gs_duplicated_rgbd[batch_idx * camera_num * (color_dims + 2) * total_gauss_all_tiles + camera_idx * (color_dims + 2) * total_gauss_all_tiles + gs_sta_pos], color_dims + 1, 4*valid_gs_num_ceil, 4*total_gauss_all_tiles - 4*valid_gs_num_ceil, ((1152 - valid_gs_num_ceil) / (8)));
                     _tmp_devent_ready_ubin_1.set();
                     _tmp_devent_ready_ubin_1.wait();
                     _tmp_sevent_valid_ubout_1.wait();
@@ -134,10 +144,6 @@ __aicore__ inline void cube_based_splatting_cube_vec(GM_ADDR means2d_, GM_ADDR o
                     if (get_subblockid() == 0) {
                         UB2L1_ND2NZ(gs_feature_l1_vec1.get(cnt), gs_feature_local.get(cnt), Align16B(6), 1152, 6, valid_gs_num_ceil, 1152);
                         UB2L1_ND2NZ(gs_color_l1_vec1.get(cnt), gs_rgbd_local.get(cnt), Align16B(5), 1152, color_dims + 2, valid_gs_num_ceil, 1152);
-                        if (pixel_feature_init_vec == 0) {
-                            pixel_feature_init_vec = (int) 1;
-                            UB2L1_ND2NZ(pixel_feature_l1, pixel_feature, Align16B(6), cal_pixel, 6, cal_pixel, cal_pixel);
-                        }
                     } else {
                         UB2L1_ND2NZ(gs_feature_l1_vec2.get(cnt), gs_feature_local.get(cnt), Align16B(6), 1152, 6, valid_gs_num_ceil, 1152);
                         UB2L1_ND2NZ(gs_color_l1_vec2.get(cnt), gs_rgbd_local.get(cnt), Align16B(5), 1152, color_dims + 2, valid_gs_num_ceil, 1152);
@@ -176,7 +182,7 @@ __aicore__ inline void cube_based_splatting_cube_vec(GM_ADDR means2d_, GM_ADDR o
     WAIT_CUBE(1, PIPE_S);
     ALLVEC_READY(2, PIPE_V);
     ALLVEC_WAIT(2, PIPE_V);
-    Simt::VF_CALL<apply_background_render_simt>(Simt::Dim3{1024, 1, 1}, (__gm__ float*) (unnorm_render_result).GetPhyAddr(), (__gm__ float*) (render_result).GetPhyAddr(), (__gm__ float*) (render_weight).GetPhyAddr(), (__gm__ int*) (tile_gs_num).GetPhyAddr(), (__gm__ float*) (bg_color).GetPhyAddr(), weight_background, GetBlockIdx(), 2*GetBlockNum(), batch_size, camera_num, num_tile, cal_pixel, color_dims);
+    Simt::VF_CALL<apply_background_render_simt>(Simt::Dim3{1024, 1, 1}, (__gm__ float*) (unnorm_render_result).GetPhyAddr(), (__gm__ float*) (render_result).GetPhyAddr(), (__gm__ float*) (render_weight).GetPhyAddr(), (__gm__ float*) (render_alpha).GetPhyAddr(), (__gm__ int*) (tile_gs_num).GetPhyAddr(), (__gm__ float*) (bg_color).GetPhyAddr(), weight_background, GetBlockIdx(), 2*GetBlockNum(), batch_size, camera_num, num_tile, cal_pixel, color_dims);
 
     // Auto generated code. Readability is not guaranteed.
 }

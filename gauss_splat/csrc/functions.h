@@ -107,7 +107,7 @@ void fused_adam_multi_lr(std::vector<at::Tensor>& params, std::vector<at::Tensor
 std::tuple<at::Tensor, at::Tensor, at::Tensor> cube_based_splatting_stage1(at::Tensor& means2d, at::Tensor& opacity, at::Tensor& conics,
                                                          at::Tensor& covars2d, at::Tensor& cnt, at::Tensor& tile_grid, at::Tensor& colors, at::Tensor& depths, at::Tensor& gather_result, at::Tensor& tiles_per_gauss, at::Tensor& gather_valid_guass, at::Tensor& tiles_per_gauss_cumsum, int32_t image_width, int32_t image_height, int32_t tile_size, int32_t block_dim, bool use_polynomial, bool use_tighter_culling, bool use_tightest_culling);
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> cube_based_splatting_stage2(at::Tensor& means2d, at::Tensor& opacity, at::Tensor& vi, at::Tensor& conics,
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> cube_based_splatting_stage2(at::Tensor& means2d, at::Tensor& opacity, at::Tensor& vi, at::Tensor& conics,
                                                                             at::Tensor& colors, at::Tensor& depths,
                                                                             at::Tensor& sort_gather_tilekey_depth,
                                                                             at::Tensor& unsort_gather_gauss_idx,
@@ -123,7 +123,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> cube_based_splatting_bwd(at::Tensor& d_color_norm, at::Tensor& render_color,
                      at::Tensor& gs_duplicated_features, at::Tensor& gs_duplicated_rgbd, at::Tensor& tile_gs_num, at::Tensor& tile_gs_start_pos, at::Tensor& sort_gather_gauss_idx, at::Tensor& sort_gather_tilekey_depth,
-                     at::Tensor& lb_sched, at::Tensor& v_weight, at::Tensor& bg_color, at::Tensor& opacity, at::Tensor& vi, int32_t tile_size, int32_t render_channel_num, int32_t use_weight_loss, int32_t block_dim, int32_t gaussian_num, float weight_background, int32_t accuracy_backward,
+                     at::Tensor& lb_sched, at::Tensor& v_weight, at::Tensor& bg_color, at::Tensor& opacity, at::Tensor& vi, const c10::optional<at::Tensor>& v_alpha, int32_t tile_size, int32_t render_channel_num, int32_t use_weight_loss, int32_t block_dim, int32_t gaussian_num, float weight_background, int32_t accuracy_backward,
                      at::Tensor& d_gs, at::Tensor& d_opacity, at::Tensor& d_vi, at::Tensor& alpha_max_out, at::Tensor& grad_abs_out);
 
 at::Tensor get_row_render_schedule(const at::Tensor &nums_tensor, int num_cores, int tiles_per_row);

@@ -13,7 +13,7 @@ SH_DEGREE = int(sys.argv[2]) if len(sys.argv) > 2 else 0
 PERF_STEPS = int(sys.argv[3]) if len(sys.argv) > 3 and MODE == 'backward' else 10
 
 HERE = os.path.dirname(os.path.abspath(__file__))  # examples/arch35
-CKPT_DIR = 'checkpoints'
+CKPT_DIR = os.path.join(HERE, 'checkpoints')
 
 CKPT_LEVELS = [
     (200_000, 'ckpt_31_rank0_20w.pt'),

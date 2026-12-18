@@ -183,6 +183,10 @@ class Arch22Config(Config):
             raise RuntimeError(
                 "--use-mask requires the A5 (arch35) clip_lastids render backend")
 
+    def _apply_densify_to_strategy(self):
+        super()._apply_densify_to_strategy()
+        self.strategy.screen_prune = True
+
 
 @dataclass
 class Arch35Config(Config):

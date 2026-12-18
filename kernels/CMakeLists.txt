@@ -17,6 +17,9 @@ set(ASCEND_OPS
     gaussian_sort
     projection_three_dims_gaussian_forward
     quat_scales_to_covars
+    # quat -> rotation matrix (fwd / bwd), A5/arch35 only (no arch22 sources).
+    quat_to_rotmat_fwd
+    quat_to_rotmat_bwd
     sh_preprocess
     sh_preprocess_bwd
     spherical_harmonics_bwd

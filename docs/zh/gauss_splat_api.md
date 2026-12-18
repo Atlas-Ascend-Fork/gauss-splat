@@ -414,6 +414,45 @@ lb_sched_tensor = gauss_splat.get_render_schedule_cpp(
 
 ---
 
+### 11. quat_to_rotmat
+
+**功能**: 将四元数转换为 3×3 旋转矩阵（仅 A5 / arch35 支持），支持自动求导。采用 channel-first 布局，`quat` 通道顺序为 wxyz；退化输入（`norm_sq < 1e-7`）正向输出单位矩阵、反向输出全 0。
+
+**位置**: `gauss_splat.quat_to_rotmat`；底层接口为 `gauss_splat.gsplat_c.quat_to_rotmat_fwd` 与 `gauss_splat.gsplat_c.quat_to_rotmat_bwd`
+
+**参数**:
+
+- `quat` (Tensor): 原始（未归一化）四元数，形状 (B, 4, N)，float32，NPU 连续张量；通道 `c=0..3` 依次为 (w, x, y, z)
+- 反向输入 `v_rotmat` (Tensor): 旋转矩阵的上游梯度，形状 (B, 3, 3, N)，float32，NPU 连续张量；由 autograd 自动传入，直接调用 `gauss_splat.gsplat_c.quat_to_rotmat_bwd(quat, v_rotmat)` 时显式传入
+
+**返回值**:
+
+- `rotmat` (Tensor): 旋转矩阵，形状 (B, 3, 3, N)，float32；`rotmat[b, i, j, n] = R[i][j]`
+- 反向输出 `v_quat` (Tensor): 四元数梯度，形状 (B, 4, N)，float32，通道顺序 wxyz
+
+**约束**:
+
+- 仅支持 Ascend 950PR/Ascend 950DT（arch35），其他产品不支持
+- 仅支持 float32、ND 连续张量；不支持空 tensor；B≥1、N≥1，B·N≤2^31−1；同一接口内各参数的 B、N 必须一致
+- 退化语义：当 `norm_sq = w²+x²+y²+z² < 1e-7`（FP32 严格小于）时，正向逐位输出单位矩阵（对角 1.0、其余 +0.0），反向逐位输出全 +0.0（退化分支优先于 NaN/Inf 传播）
+- 输入含 NaN/Inf 时按 IEEE 浮点规则传播，不做特殊处理（退化分支除外）
+- autograd 支持：`quat_to_rotmat` 为 `torch.autograd.Function` 封装，前向调用 `quat_to_rotmat_fwd` 并保存原始 `quat`，反向调用 `quat_to_rotmat_bwd`；非连续输入会自动转为连续
+- 底层 aclnn 接口详情见 [aclnnQuatToRotmatFwd](kernels/aclnnQuatToRotmatFwd.md) 与 [aclnnQuatToRotmatBwd](kernels/aclnnQuatToRotmatBwd.md)
+
+**示例**:
+
+```python
+import torch
+import gauss_splat
+
+quat = torch.randn(2, 4, 17, device="npu", dtype=torch.float32, requires_grad=True)
+rotmat = gauss_splat.quat_to_rotmat(quat)   # (2, 3, 3, 17)
+rotmat.sum().backward()
+print(rotmat.shape, quat.grad.shape)        # (2, 3, 3, 17), (2, 4, 17)
+```
+
+---
+
 ## 数据类型说明
 
 ### 张量设备要求

@@ -14,7 +14,8 @@ else()
     ${CMAKE_CURRENT_SOURCE_DIR}/DensifySplit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/GetBatchRenderSchedule.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/GetRowRenderSchedule.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/WeightLoss.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/WeightLoss.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/QuatToRotmat.cpp)
 endif()
 
 if(BUILD_STAGE EQUAL 2)

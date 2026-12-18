@@ -162,7 +162,7 @@ print(f"渲染深度形状: {render_depths.shape}")  # (1, 1080, 1920, 1)
 | `gaussian_sort`                        | 高斯球深度排序，对高斯球按深度进行Tile-based排序，用于渲染流水线                                 |
 | `flash_gaussian_build_mask`            | Flash渲染掩码构建，构建Flash Gaussian Splatting渲染所需的掩码和索引                              |
 | `gaussian_filter`                      | 高斯球筛选（低级API），独立筛选算子，通常在 `projection_three_dims_gaussian_fused`内部自动调用 |
-| `fused_ssim`                           | 融合SSIM（结构相似度）前向/反向计算，用于训练损失，支持自动反向传播                              |
+| `fused_ssim`                           | 融合SSIM（结构相似度）前向/反向计算，用于训练损失；支持可选 mask 加权（返回整批加权均值标量；mask 仅 A5 支持），支持自动反向传播 |
 | `Rasterizer`                           | 完整渲染器（推荐），封装完整渲染流水线（投影+排序+Tile构建+渲染计算）                            |
 | `get_render_schedule_cpp`              | 渲染调度辅助，获取渲染调度信息（内部辅助函数）                                                   |
 | `color_exposure`                       | 高斯球颜色做曝光处理，支持自动反向传播 |
@@ -187,8 +187,8 @@ print(f"渲染深度形状: {render_depths.shape}")  # (1, 1080, 1920, 1)
 |  10  | FlashGaussianBuildMask             | `gauss_splat.gsplat_c.flash_gaussian_build_mask`              | A2/A3/A5  | [API文档](docs/zh/kernels/aclnnFlashGaussianBuildMask.md)             |
 |  11  | CalcRenderFwdClipLastids       | `gauss_splat.gsplat_c.calc_render_fwd_clip_last_ids`          |    A5     | [API文档](docs/zh/kernels/aclnnCalcRenderFwdClipLastids.md)           |
 |  12  | CalcRenderBwdClipLastids       | `gauss_splat.gsplat_c.calc_render_bwd_clip_last_ids`          |    A5     | [API文档](docs/zh/kernels/aclnnCalcRenderBwdClipLastids.md)           |
-|  13  | FusedSsimForward                   | `gauss_splat.gsplat_c.fused_ssim_forward`                     | A2/A3/A5  | [API文档](docs/zh/kernels/aclnnFusedSsimForward.md)                   |
-|  14  | FusedSsimBackward                  | `gauss_splat.gsplat_c.fused_ssim_backward`                    | A2/A3/A5  | [API文档](docs/zh/kernels/aclnnFusedSsimBackward.md)                  |
+|  13  | FusedSsimForward                   | `gauss_splat.gsplat_c.fused_ssim_forward`                     | A2/A3/A5 | [API文档](docs/zh/kernels/aclnnFusedSsimForward.md)                   |
+|  14  | FusedSsimBackward                  | `gauss_splat.gsplat_c.fused_ssim_backward`                    | A2/A3/A5 | [API文档](docs/zh/kernels/aclnnFusedSsimBackward.md)                  |
 |  15  | ColorExposureFwd                  | `gauss_splat.gsplat_c.color_exposure_fwd`                    | A5  | [API文档](docs/zh/kernels/aclnnColorExposureFwd.md)                  |
 |  16  | ColorExposureBwd                  | `gauss_splat.gsplat_c.color_exposure_bwd`                    | A5  | [API文档](docs/zh/kernels/aclnnColorExposureBwd.md)                  |
 

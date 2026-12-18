@@ -375,22 +375,31 @@ lb_sched_tensor = gauss_splat.get_render_schedule_cpp(
 
 ### 9. fused_ssim
 
-**Function**: Computes structural similarity (SSIM) with autograd support.
+**Function**: Computes the mask-weighted mean of the structural similarity (SSIM) (3DGS semantics: the variances are not clamped, C1 = 1e-4, C2 = 9e-4) with autograd support. The underlying implementation dispatches by architecture: on A5 (arch35) the fused operators `aclnnFusedSsimForward` / `aclnnFusedSsimBackward` are used ([aclnnFusedSsimForward](kernels/aclnnFusedSsimForward_en.md), [aclnnFusedSsimBackward](kernels/aclnnFusedSsimBackward_en.md)); on A2/A3 (arch22) the retained arch22 operators (`ssim_map + 5 window moments`) provide the same scalar interface but do **not support `mask`** (passing `mask` raises `ValueError`).
 
 **Location**: `gauss_splat.fused_ssim`
 
 **Parameters**:
 
-- `img1` (Tensor): Image, shape (B, C, H, W), float32
-- `img2` (Tensor): Image, shape (B, C, H, W), float32
-- `window_size` (int): Window size, default 7
-- `sigma` (float): Gaussian window standard deviation, default 0.75
-- `size_average` (bool): Whether to average, default True
-- `reduction` (str, optional): "mean", "sum", or "none"; overrides `size_average` when set
+- `img1` (Tensor): Image, shape (B, C, H, W) or (C, H, W), float32, on NPU ((C, H, W) is normalized to (B, C, H, W) via unsqueeze(0) in the Python layer); numel must not exceed 2^31-1, and both H and W must not exceed 2^31-1-1024 (int32 tile geometry margin)
+- `img2` (Tensor): Image, shape (B, C, H, W) or (C, H, W), float32; must have the same shape and device as `img1` (and likewise satisfies numel ≤ 2^31-1 and H/W ≤ 2^31-1-1024)
+- `window_size` (int): Gaussian window size, an odd number from 1 to 15, default 7
+- `sigma` (float): Standard deviation of the Gaussian window, default 0.75
+- `mask` (Tensor, optional): Per-pixel weight `M`, float32, shape (H, W), (B, H, W) or (B, 1, H, W); the first two are normalized to (B, 1, H, W) via unsqueeze in the Python layer ((H, W) is broadcast over batches), then broadcast over channels to (B, C, H, W); values must be non-negative and finite, and fractional weights are allowed; negative values and NaN/±Inf do not raise an error and are sanitized to 0 in the computation (they do not contribute to any output statistic); `None` means an all-ones weight. Gradients with respect to `mask` are not supported
 
 **Return Values**:
 
-- `ssim` (Tensor): A scalar for "mean" or "sum"; shape (B,) for "none"
+- `ssim` (Tensor): 0-dim scalar (mask-weighted mean); the backward pass calls `aclnnFusedSsimBackward` to produce the gradients of `img1` / `img2` with the same shapes as the inputs
+
+**Example**:
+
+```python
+ssim = gauss_splat.fused_ssim(img1, img2, window_size=11, sigma=0.75, mask=loss_mask)   # 0-dim scalar
+loss = 1.0 - ssim
+loss.backward()
+```
+
+> Low-level bindings depend on the architecture: on arch35 `gauss_splat.gsplat_c.fused_ssim_forward(img1, img2, weight, mask, window_size)` returns the 5-tuple `(score, v_mu1, v_mu2, v_s12, v_s11)` (the four derivative coefficient maps: `v_mu1` = derivative coefficient of s with respect to mu1=G(x), `v_mu2` = derivative coefficient of s with respect to mu2=G(y), `v_s12` = derivative coefficient of s with respect to s12=G(x·y), `v_s11` = derivative coefficient of s with respect to s11=G(x²) which equals s22=G(y²) and carries the common factor 2 in the implementation; all four already include the `M / D_safe` normalization and are the unchanged forward outputs) and `gauss_splat.gsplat_c.fused_ssim_backward(grad_score, img1, img2, weight, v_mu1, v_mu2, v_s12, v_s11, None, window_size)` returns `(dx, dy)` (backward scales directly by `grad_score`); on arch22 the same binding names are used: forward returns `(ssim_map, mu1, mu2, S11, S22, S12)`; backward takes arguments in the order `grad_ssim_map, img1, img2, weight, mu1, mu2, S12, S11, S22, window_size` (the binding reorders them to the arch22 aclnn order `mu1, mu2, S11, S22, S12`) and the Python layer exposes the same scalar API, but without `mask` support (passing `mask` raises `ValueError`). `weight` is the length-16 Gaussian window built by `gauss_splat.ops.fused_ssim.make_ssim_weight(window_size, sigma)`. The `grad_score` entry only requires numel==1; the binding layer accepts any single-element shape such as 0-D or `[1,1]` and reshapes it to `(1,)` before the call (calling aclnn directly requires the shape to be strictly `(1,)`).
 
 ---
 ### 10. color_exposure

@@ -1,184 +1,199 @@
 /**
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms of the CANN Open Software
+ * License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
+ * See the License for the specific language governing permissions and limitations under the License.
  */
 
+// =============================================================================
+// kernels/fused_ssim_backward/op_host/arch35/fused_ssim_backward.cpp
+//
+// FusedSsimBackward（arch35 / Ascend950PR）算子定义（OpDef）与图模式形状 / 类型推导。
+// 输入为 forward 保存的导数图 v_mu1 / v_mu2 / v_s12 / v_s11，已含 M / D_safe 归一化：
+//   v_mu1 = s 对 mu1 的导数系数（mu1 = G(x)）；v_mu2 = s 对 mu2 的导数系数（mu2 = G(y)）；
+//   v_s12 = s 对 s12 的导数系数（s12 = G(x·y)）；v_s11 = s 对 s11 的导数系数
+//   （s11 = G(x²)；与 s22 = G(y²) 相同，实现含公共因子 2，即 2·∂s/∂s11 = 2·∂s/∂s22）；
+//   反向公式：dx = G(v_mu1) + y·G(v_s12) + x·G(v_s11)，dy = G(v_mu2) + x·G(v_s12) + y·G(v_s11)。
+// M 为 mask 权重（无 mask 时 M ≡ 1），D = ΣM，D_safe = D > 0 ? D : 1（无 mask 时 D_safe = B·C·H·W）。
+//
+//   输入：x / y / weight / v_mu1 / v_mu2 / v_s12 / v_s11 / grad_score（8 个，全部 REQUIRED，float32 ND；无可选输入）
+//   属性：window_size（REQUIRED，Int；奇数 1..15，须与 forward 一致）
+//   输出：dx / dy（REQUIRED，float32 ND）
+//   InferShape：dx / dy → x.shape（符号化 BCHW，支持动态 shape）
+//   InferDataType：全部 FLOAT
+//   Tiling：FusedSsimBackwardTilingFunc（本文件），经 AICore().SetTiling 注册；
+//   AICore 配置：AddConfig("ascend950")。
+//
+// 与 arch22 接口的差异：移除 grad_ssim_map / mu1 / mu2 / S11 / S22 / S12 输入与
+// need_grad_img2 属性；输出 grad_img1 / grad_img2 更名为 dx / dy，始终同时计算。
+// =============================================================================
+
+#include <limits>
+
 #include "fused_ssim_backward_tiling.h"
+#include "op_common/log/log.h"
 #include "register/op_def_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 
 namespace {
-static constexpr int32_t RESERVED_WORKSPACE_SIZE = 16 * 1024 * 1024;
-static const int64_t MAX_CORE_NUM = 48;
-static const float UB_RATIO = 0.85;
+constexpr size_t kWorkspaceNum = 1;
+constexpr int64_t kMaxNumel = std::numeric_limits<int32_t>::max();  // int32 设备寻址上限
+constexpr int64_t kMaxSpatialDim = kMaxNumel - 1024;
+constexpr int64_t kMaxWindow = 15;
+constexpr int64_t kWeightLen = 16;
+constexpr uint32_t kUbReserveFloats = 1024;     // 预留 4 KiB
+constexpr uint32_t kConstFloats = 128;          // weight 抽头 64 + grad_score / scale 行 64
+constexpr uint32_t kMaxTileW = 256;
+constexpr uint32_t kAlignFloats = 64;           // 64 float = 256 B
+constexpr uint32_t kHorizontalPlaneNum = 4;
+constexpr uint32_t kTilePlaneNum = 4;
 
-// Input index map -- must match Op::Input(...) order below.
-static const int64_t GRAD_SSIM_MAP_PTR_INDEX = 0;
+inline uint32_t CeilDiv(uint32_t a, uint32_t b)
+{
+    return (a + b - 1) / b;
+}
 
-static const int64_t DIM_B = 0;
-static const int64_t DIM_C = 1;
-static const int64_t DIM_H = 2;
-static const int64_t DIM_W = 3;
+ge::graphStatus CheckInputs(gert::TilingContext* context, optiling::FusedSsimBackwardTilingData* td)
+{
+    const gert::StorageShape* xStorage = context->GetInputShape(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, xStorage);
+    const gert::Shape xShape = xStorage->GetStorageShape();
+    const int64_t numel = xShape.GetShapeSize();
+    OP_CHECK_IF(xShape.GetDimNum() != 4 || numel < 1 || numel > kMaxNumel,
+                OP_LOGE(context, "x must be a 4-D non-empty tensor with numel <= 2^31-1"),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(xShape.GetDim(2) > kMaxSpatialDim || xShape.GetDim(3) > kMaxSpatialDim,
+                OP_LOGE(context, "H/W must not exceed 2^31-1-1024"), return ge::GRAPH_FAILED);
 
-static const int64_t WINDOW_SIZE_ATTR_INDEX = 0;
-static const int64_t NEED_GRAD_IMG2_ATTR_INDEX = 1;
+    static const size_t sameShapeInputs[] = {1, 3, 4, 5, 6};
+    for (size_t i = 0; i < sizeof(sameShapeInputs) / sizeof(sameShapeInputs[0]); ++i) {
+        const gert::StorageShape* inStorage = context->GetInputShape(sameShapeInputs[i]);
+        OP_CHECK_NULL_WITH_CONTEXT(context, inStorage);
+        OP_CHECK_IF(inStorage->GetStorageShape() != xShape,
+                    OP_LOGE(context, "y/v_mu1/v_mu2/v_s12/v_s11 must have the same shape as x"),
+                    return ge::GRAPH_FAILED);
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        const gert::StorageShape* outStorage = context->GetOutputShape(i);
+        OP_CHECK_NULL_WITH_CONTEXT(context, outStorage);
+        OP_CHECK_IF(outStorage->GetStorageShape() != xShape,
+                    OP_LOGE(context, "dx/dy must have the same shape as x"), return ge::GRAPH_FAILED);
+    }
+
+    const gert::StorageShape* wStorage = context->GetInputShape(2);
+    const gert::StorageShape* gradStorage = context->GetInputShape(7);
+    OP_CHECK_NULL_WITH_CONTEXT(context, wStorage);
+    OP_CHECK_NULL_WITH_CONTEXT(context, gradStorage);
+    const gert::Shape wShape = wStorage->GetStorageShape();
+    const gert::Shape gradShape = gradStorage->GetStorageShape();
+    OP_CHECK_IF(wShape.GetDimNum() != 1 || wShape.GetDim(0) != kWeightLen,
+                OP_LOGE(context, "weight must be [16]"), return ge::GRAPH_FAILED);
+    OP_CHECK_IF(gradShape.GetDimNum() != 1 || gradShape.GetDim(0) != 1,
+                OP_LOGE(context, "grad_score must be [1]"), return ge::GRAPH_FAILED);
+
+    const auto* attrs = context->GetAttrs();
+    OP_CHECK_NULL_WITH_CONTEXT(context, attrs);
+    const int64_t* windowSizePtr = attrs->GetAttrPointer<int64_t>(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, windowSizePtr);
+    const int64_t windowSize = *windowSizePtr;
+    OP_CHECK_IF(windowSize < 1 || windowSize > kMaxWindow || (windowSize % 2) == 0,
+                OP_LOGE(context, "window_size must be an odd number in [1, 15]"), return ge::GRAPH_FAILED);
+
+    td->set_B(static_cast<uint32_t>(xShape.GetDim(0)));
+    td->set_C(static_cast<uint32_t>(xShape.GetDim(1)));
+    td->set_H(static_cast<uint32_t>(xShape.GetDim(2)));
+    td->set_W(static_cast<uint32_t>(xShape.GetDim(3)));
+    td->set_windowSize(static_cast<uint32_t>(windowSize));
+    return ge::GRAPH_SUCCESS;
+}
+
+// 按 UB 容量闭式反解 TH：Bytes/4 = TH·(P + 8A) + (K-1)·(P + 4A) + 128
+void ComputeGeometry(uint32_t W, uint32_t H, uint32_t K, uint64_t ubSize, uint32_t* tileW, uint32_t* tileH)
+{
+    const uint32_t fFull = static_cast<uint32_t>(ubSize / sizeof(float));
+    const uint32_t fImpl = (fFull > kUbReserveFloats) ? (fFull - kUbReserveFloats) : fFull;
+    *tileW = (W < kMaxTileW) ? W : kMaxTileW;
+    const uint32_t a = CeilDiv(*tileW, kAlignFloats) * kAlignFloats;
+    const uint32_t p = CeilDiv(*tileW + K - 1, kAlignFloats) * kAlignFloats;
+    const uint32_t halo = (K - 1) * (p + kHorizontalPlaneNum * a);
+    const uint32_t perRow = p + (kHorizontalPlaneNum + kTilePlaneNum) * a;
+    int64_t capacity = (static_cast<int64_t>(fImpl) - static_cast<int64_t>(kConstFloats) -
+                        static_cast<int64_t>(halo)) / static_cast<int64_t>(perRow);
+    if (capacity < 1) {
+        capacity = 1;
+    }
+    *tileH = (static_cast<uint64_t>(capacity) < H) ? static_cast<uint32_t>(capacity) : H;
+}
 } // namespace
 
 namespace optiling {
-static ge::graphStatus Tiling4FusedSsimBackward(gert::TilingContext *context)
+ge::graphStatus FusedSsimBackwardTilingFunc(gert::TilingContext* context)
 {
-    if (context->GetAttrs() == nullptr) {
+    platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+    int64_t aivNum = platform.GetCoreNumAiv();
+    OP_CHECK_IF(aivNum <= 0, OP_LOGE(context, "GetCoreNumAiv must be positive"), return ge::GRAPH_FAILED);
+    const uint32_t coreNum = static_cast<uint32_t>(aivNum);
+    uint64_t ubSize = 0;
+    platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+
+    FusedSsimBackwardTilingData td;
+    if (CheckInputs(context, &td) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
-    auto platform = context->GetPlatformInfo();
-    if (platform == nullptr) {
-        return ge::GRAPH_FAILED;
-    }
-    auto platformInfo = platform_ascendc::PlatformAscendC(platform);
-    int64_t aivCoreNum = platformInfo.GetCoreNumAiv();
-    if (aivCoreNum == 0) {
-        return ge::GRAPH_FAILED;
-    }
-    if (aivCoreNum > MAX_CORE_NUM) {
-        aivCoreNum = MAX_CORE_NUM;
-    }
+    uint32_t tileW = 0;
+    uint32_t tileH = 0;
+    ComputeGeometry(td.get_W(), td.get_H(), td.get_windowSize(), ubSize, &tileW, &tileH);
+    td.set_tileW(tileW);
+    td.set_tileH(tileH);
+    td.set_workerNum(coreNum);
+    td.set_ubSize(static_cast<uint32_t>(ubSize));
 
-    // Shape comes from grad_ssim_map (input 0). All other [B,C,H,W] inputs share it;
-    // weight is 1D length-16.
-    const gert::StorageShape *gShape = context->GetInputShape(GRAD_SSIM_MAP_PTR_INDEX);
-    if (gShape == nullptr || gShape->GetStorageShape().GetDimNum() != 4U) {
-        return ge::GRAPH_FAILED;
-    }
-    int64_t b = gShape->GetStorageShape().GetDim(DIM_B);
-    int64_t c = gShape->GetStorageShape().GetDim(DIM_C);
-    int64_t height = gShape->GetStorageShape().GetDim(DIM_H);
-    int64_t width = gShape->GetStorageShape().GetDim(DIM_W);
-    int64_t bcNum = b * c;
-    if (bcNum == 0 || height == 0 || width == 0) {
-        return ge::GRAPH_FAILED;
-    }
+    size_t* ws = context->GetWorkspaceSizes(kWorkspaceNum);
+    OP_CHECK_NULL_WITH_CONTEXT(context, ws);
+    ws[0] = platform.GetLibApiWorkSpaceSize();
 
-    auto attrs = context->GetAttrs();
-    // CANN 8.5: Int() attr stored in 8-byte slot but only low 32 bits hold value;
-    // upper 32 bits carry a type-tag-ish 0x10007 mask -- read via int32_t ptr to avoid garbage.
-    const int32_t *windowPtr = attrs->GetAttrPointer<int32_t>(WINDOW_SIZE_ATTR_INDEX);
-    const int32_t *needGradImg2Ptr = attrs->GetAttrPointer<int32_t>(NEED_GRAD_IMG2_ATTR_INDEX);
-    if (windowPtr == nullptr || needGradImg2Ptr == nullptr || *windowPtr <= 0) {
-        return ge::GRAPH_FAILED;
-    }
-    int64_t windowSize = static_cast<int64_t>(*windowPtr);
-    int64_t radius = windowSize / 2;
-    int64_t needGradImg2 = static_cast<int64_t>(*needGradImg2Ptr);
+    td.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
+    context->GetRawTilingData()->SetDataSize(td.GetDataSize());
+    OP_LOGI(context, "tiling: B=%u C=%u H=%u W=%u windowSize=%u tileH=%u tileW=%u workerNum=%u",
+            td.get_B(), td.get_C(), td.get_H(), td.get_W(), td.get_windowSize(),
+            td.get_tileH(), td.get_tileW(), td.get_workerNum());
 
-    // Same row-band tiling as forward: split image's H rows across coresPerImage
-    // cores so each core sees its 7-row halo within a single image (no bc cross).
-    int64_t coresPerImage = aivCoreNum / bcNum;
-    if (coresPerImage < 1) {
-        coresPerImage = 1;
-    }
-    if (coresPerImage > height) {
-        coresPerImage = height;
-    }
-    int64_t rowsPerCore = (height + coresPerImage - 1) / coresPerImage;
-    coresPerImage = (height + rowsPerCore - 1) / rowsPerCore;
-    int64_t needCoreNum = coresPerImage * bcNum;
-
-    // Per-core GM scratch for separable conv intermediate: K_a / K_b / K_g vertical
-    // conv accumulators with halo prefix + tail pad. Same padLen layout as forward.
-    // For 1-sided: 3 K maps; 2-sided (need_g2=1): 4 K maps (add K_a2).
-    const int64_t HALO_LEFT = 8;
-    const int64_t ALIGN = 8;
-    const int64_t haloAlign = 8;
-
-    int64_t numKMaps = (needGradImg2 == 1) ? 4 : 3;
-    uint64_t ubSizeBytesU64 = 0;
-    platformInfo.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSizeBytesU64);
-    int64_t ubSizeBytes = static_cast<int64_t>(ubSizeBytesU64 * UB_RATIO);
-    int64_t chunkW = width;
-    {
-        int64_t lo = ALIGN;
-        int64_t hi = ((width + ALIGN - 1) / ALIGN) * ALIGN;
-        if (hi < lo) { hi = lo; }
-        while (lo <= hi) {
-            int64_t mid = ((lo + hi) / 2 / ALIGN) * ALIGN;
-            if (mid < lo) { mid = lo; }
-            int64_t effW = mid + 2 * haloAlign;
-            int64_t wA = ((effW + ALIGN - 1) / ALIGN) * ALIGN;
-            int64_t pLen = ((HALO_LEFT + effW + radius + ALIGN - 1) / ALIGN) * ALIGN;
-            int64_t ringMaps = (2 * radius + 1) * 3;
-            int64_t ubNeed = 64 + (6 + 2 + 2 + 3 + 3 + ringMaps) * wA * 4 + 3 * pLen * 4;
-            if (ubNeed <= static_cast<int64_t>(ubSizeBytes)) {
-                chunkW = mid;
-                lo = mid + ALIGN;
-            } else {
-                hi = mid - ALIGN;
-            }
-        }
-    }
-    if (chunkW > width) { chunkW = width; }
-    int64_t numWChunks = (width + chunkW - 1) / chunkW;
-
-    int64_t padLen = ((HALO_LEFT + chunkW + 2 * haloAlign + radius) + ALIGN - 1) / ALIGN * ALIGN;
-    int64_t perCoreWsFloats = numKMaps * padLen;
-    int64_t userWsBytes = needCoreNum * perCoreWsFloats * static_cast<int64_t>(sizeof(float));
-    size_t sysWorkspaceByteSize = static_cast<size_t>(platformInfo.GetLibApiWorkSpaceSize());
-
-    FusedSsimBackwardTilingData tiling;
-    tiling.set_needCoreNum(needCoreNum);
-    tiling.set_bcNum(bcNum);
-    tiling.set_height(height);
-    tiling.set_width(width);
-    tiling.set_windowSize(windowSize);
-    tiling.set_radius(radius);
-    tiling.set_coresPerImage(coresPerImage);
-    tiling.set_rowsPerCore(rowsPerCore);
-    tiling.set_sysWsBytes(static_cast<int64_t>(sysWorkspaceByteSize));
-    tiling.set_perCoreWsFloats(perCoreWsFloats);
-    tiling.set_needGradImg2(needGradImg2);
-    tiling.set_chunkW(chunkW);
-    tiling.set_numWChunks(numWChunks);
-
-    size_t *currentWorkspace = context->GetWorkspaceSizes(1);
-    if (currentWorkspace == nullptr) {
-        return ge::GRAPH_FAILED;
-    }
-    currentWorkspace[0] = sysWorkspaceByteSize + static_cast<size_t>(userWsBytes) + RESERVED_WORKSPACE_SIZE;
-
-    tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
-    context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
-    // Tiling key: 1 = 1-sided (grad_img1 only path), 2 = 2-sided (grad_img1 + grad_img2).
-    // Kernel uses this to dispatch to the right Process() and avoid the K_a2 compute on hot path.
-    context->SetTilingKey(needGradImg2 == 1 ? 2 : 1);
-    context->SetBlockDim(needCoreNum);
+    OP_CHECK_IF(context->SetBlockDim(coreNum) != ge::GRAPH_SUCCESS,
+                OP_LOGE(context, "Failed to set BlockDim!"), return ge::GRAPH_FAILED);
+    OP_CHECK_IF(context->SetTilingKey(0) != ge::GRAPH_SUCCESS,
+                OP_LOGE(context, "Failed to set TilingKey!"), return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
+
 } // namespace optiling
 
 namespace ge {
 static ge::graphStatus InferShape(gert::InferShapeContext *context)
 {
-    // grad_img1 (output 0) and grad_img2 (output 1) both share grad_ssim_map's [B,C,H,W].
-    const gert::Shape *gShape = context->GetInputShape(0);
-    if (gShape == nullptr) {
+    const gert::Shape *xShape = context->GetInputShape(0);
+    if (xShape == nullptr) {
         return GRAPH_FAILED;
     }
-    for (int32_t i = 0; i < 2; i++) {
+    // dx / dy → x.shape（符号化 BCHW，支持动态 shape）
+    for (int32_t i = 0; i < 2; ++i) {
         gert::Shape *outShape = context->GetOutputShape(i);
-        if (outShape != nullptr) {
-            *outShape = *gShape;
+        if (outShape == nullptr) {
+            return GRAPH_FAILED;
         }
+        *outShape = *xShape;
     }
     return GRAPH_SUCCESS;
 }
 
 static ge::graphStatus InferDataType(gert::InferDataTypeContext *context)
 {
+    // 输出固定为 float32
     for (int32_t i = 0; i < 2; i++) {
-        context->SetOutputDataType(i, context->GetInputDataType(0));
+        OP_CHECK_IF(context->SetOutputDataType(i, ge::DT_FLOAT) != ge::GRAPH_SUCCESS,
+                    OP_LOGE(context, "Failed to set output dtype for index %d!", i), return ge::GRAPH_FAILED);
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -189,18 +204,13 @@ class FusedSsimBackward : public OpDef {
 public:
     explicit FusedSsimBackward(const char *name) : OpDef(name)
     {
-        // 9 inputs: grad_ssim_map, img1, img2, weight, mu1, mu2, S11, S22, S12
-        this->Input("grad_ssim_map")
+        // 8 个输入全部 REQUIRED（顺序即索引：x, y, weight, v_mu1, v_mu2, v_s12, v_s11, grad_score）
+        this->Input("x")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("img1")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT})
-            .Format({ge::FORMAT_ND})
-            .UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("img2")
+        this->Input("y")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
@@ -210,57 +220,51 @@ public:
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("mu1")
+        // forward 保存的 4 张导数图（已含 M / D_safe 归一化，定义见文件头）
+        this->Input("v_mu1")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("mu2")
+        this->Input("v_mu2")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("S11")
+        this->Input("v_s12")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("S22")
+        this->Input("v_s11")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
-        this->Input("S12")
+        // 上游对 score 的标量梯度：设备侧张量 [1]（严格 1 维；reshape 由 Python 绑定层负责）
+        this->Input("grad_score")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
-
-        // 2 outputs: grad_img1 (hot path), grad_img2 (only filled when need_grad_img2=true,
-        // else kernel skips its compute and the buffer holds zeros from the workspace).
-        this->Output("grad_img1")
+        this->Output("dx")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
-        this->Output("grad_img2")
+        this->Output("dy")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
-
-        // Attrs: window_size matches forward; need_grad_img2 controls 1-sided vs 2-sided
-        // tiling key. Both are required (the Python wrapper sets need_grad_img2 from
-        // ctx.needs_input_grad[1]).
         this->Attr("window_size").AttrType(REQUIRED).Int();
-        this->Attr("need_grad_img2").AttrType(REQUIRED).Int();
 
         this->SetInferShape(ge::InferShape).SetInferDataType(ge::InferDataType);
-        this->AICore().SetTiling(optiling::Tiling4FusedSsimBackward);
-        // [cbs_a5 arch35] single ascend950 socVersion (xyj build pass != A5 runtime pass)
+        this->AICore().SetTiling(optiling::FusedSsimBackwardTilingFunc);
         this->AICore().AddConfig("ascend950");
     }
 };
 
 OP_ADD(FusedSsimBackward);
 } // namespace ops
+

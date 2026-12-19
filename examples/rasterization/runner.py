@@ -27,6 +27,7 @@ from rasterization.utils import SSIM, set_random_seed, create_splats_with_optimi
 from gsplat.utils import save_ply
 from rasterization.config import Config
 from gauss_splat import fused_ssim
+from gauss_splat import has_cbs_support
 from gauss_splat import Rasterizer as _GSRasterizer
 from gauss_splat import GaussianData
 from gauss_splat import CameraData
@@ -242,6 +243,7 @@ class Runner:
         max_n_gaussian = self.strategy.cap_max if cfg.densify else "off"
         print(
             f"[GS]init rank={world_rank} world_size={world_size} "
+            f"render-backend={cfg.render_backend} "
             f"num_GS={self.splats['means'].shape[self._n_dim]} "
             f"strategy={strategy_name} "
             f"max_n_gaussian={max_n_gaussian} (cfg.max_n_gaussian={cfg.max_n_gaussian})",
@@ -287,7 +289,21 @@ class Runner:
     # overrides them for the cube-based-splatting backend.
     # ------------------------------------------------------------------
     def _build_rasterizer(self):
-        return Rasterizer(self.cfg)
+        rasterizer = Rasterizer(self.cfg)
+        # One-line proof of which backend the Rasterizer was actually built
+        # with (printed once, at construction; CBSRunner does not override
+        # this hook, so this is the single dispatch point for both backends).
+        print(
+            f"[BACKEND] rank={self.world_rank} "
+            f"render-backend={self.cfg.render_backend} "
+            f"tile_size={self._tile_size()} "
+            f"init_opa={self._init_opacity():g} "
+            f"channel_first={self.cfg.is_channel_first} "
+            f"depth_correct={self.cfg.if_depth_correct} "
+            f"cbs_support={has_cbs_support()}",
+            flush=True,
+        )
+        return rasterizer
 
     def _init_opacity(self) -> float:
         return self.cfg.init_opa

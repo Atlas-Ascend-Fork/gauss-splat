@@ -31,11 +31,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("sf_covars_fused") = true;
     m.attr("sf_render_method") = "clip_lastids";
 
-        m.def("calc_render_fwd_clip_last_ids", &calc_render_fwd_clip_last_ids);
+    m.def("calc_render_fwd_clip_last_ids", &calc_render_fwd_clip_last_ids);
     m.def("calc_render_bwd_clip_last_ids", &calc_render_bwd_clip_last_ids);
     m.def("color_exposure_fwd", &color_exposure_fwd);
     m.def("color_exposure_bwd", &color_exposure_bwd);
     m.def("fused_adam_multi_lr", &fused_adam_multi_lr);
+    m.def("densify_split", &densify_split);
 
     // CBS (cube-based splatting) ops, migrated from
     // cann-recipes-spatial-intelligence. A5/arch35 only.
@@ -45,7 +46,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("cube_based_splatting_bwd", &cube_based_splatting_bwd);
     m.def("get_row_render_schedule", &get_row_render_schedule);
     m.def("get_batch_render_schedule", &get_batch_render_schedule);
-    m.def("densify_split", &densify_split);
     m.def("weight_loss_fwd", &weight_loss_fwd);
     m.def("weight_loss_bwd", &weight_loss_bwd);
 #else

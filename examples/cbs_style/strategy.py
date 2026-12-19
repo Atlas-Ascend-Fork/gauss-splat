@@ -13,6 +13,8 @@ from typing import Literal
 import torch
 import torch.nn as nn
 
+import gauss_splat.gsplat_c as _C
+
 # Scene-global [1] parameters: not per-Gaussian, excluded from grow/prune.
 _GLOBAL_PARAMS = frozenset({"sigma", "weight_background"})
 # Per-Gaussian SH-like parameters whose high-order gradient hook must be
@@ -264,93 +266,190 @@ class CBSADCStrategy:
 
     # ------------------------------------------------------------------
     # Grow / prune
+    #
+    # grow 双实现二选一：不用的实现整体注释掉，densify_and_prune 中的调用同步切换。
+    #
+    # 切换回 torch 实现：取消下方 compute_densify_split_torch 的注释，并在
+    # densify_and_prune 中改用它。
     # ------------------------------------------------------------------
-    def densify_and_split(self, optimizers, params_dict, grads, grad_threshold,
-                          scene_extent, scaling_activation, N=2):
-        n_init_points = self._get_n(params_dict["means"], "means")
-        padded_grad = torch.zeros((n_init_points,), device=self.device)
-        padded_grad[:grads.shape[0]] = grads.squeeze()
-        selected_pts_mask = padded_grad >= grad_threshold
+    # def compute_densify_split_torch(self, params_dict, clone_mask, split_mask,
+    #                                 scaling_activation):
+    #     """Torch 原生 grow（r4 及之前的行为）。
+    #
+    #     clone：属性原样复制；Vi 系数 do/ro 父子各减半（父高斯保留）。
+    #     split：子高斯 scale=s/1.6、位置=mean+R@N(0,s)、opacity 不变；
+    #            子高斯 do/ro 取父值减半（父高斯由调用方剪除）。
+    #     输出顺序与融合版一致：clones | childA 块 | childB 块。
+    #     """
+    #     N = 2
+    #     cf = bool(self._CHANNEL_FIRST_PARAMS)
+    #     n_clone = int(clone_mask.sum().item())
+    #     n_split = int(split_mask.sum().item())
+    #     if n_clone == 0 and n_split == 0:
+    #         return None
+    #
+    #     # ---- clone 部分（原 densify_and_clone）----
+    #     clone_tensors = {}
+    #     if n_clone > 0:
+    #         clone_tensors = {
+    #             "means": self._select(params_dict["means"], "means", clone_mask),
+    #             "sh": self._select(params_dict["sh"], "sh", clone_mask),
+    #             "opacities": params_dict["opacities"][clone_mask],
+    #             "scales": self._select(params_dict["scales"], "scales", clone_mask),
+    #             "quats": self._select(params_dict["quats"], "quats", clone_mask),
+    #         }
+    #         sel = clone_mask.unsqueeze(-1).unsqueeze(-1)
+    #         for name in ("features_do", "features_ro"):
+    #             if name in params_dict:
+    #                 with torch.no_grad():
+    #                     parent = params_dict[name]
+    #                     parent.data = torch.where(sel, parent.data / 2, parent.data)
+    #                 clone_tensors[name] = params_dict[name][clone_mask]
+    #
+    #     # ---- split 部分（原 densify_and_split，mask 改由外部传入）----
+    #     split_tensors = {}
+    #     if n_split > 0:
+    #         scaling_vals = scaling_activation(params_dict["scales"])
+    #         if cf:
+    #             sel_scales = scaling_vals[:, split_mask]                 # [3, M]
+    #             stds = sel_scales.repeat(1, N)                           # [3, N*M]
+    #             samples = torch.normal(mean=torch.zeros_like(stds), std=stds)
+    #             sel_quats = params_dict["quats"][:, split_mask].t().contiguous()
+    #             rots = build_rotation(sel_quats).repeat(N, 1, 1)
+    #             new_xyz = torch.bmm(rots, samples.t().unsqueeze(-1)).squeeze(-1)
+    #             sel_means = params_dict["means"][:, split_mask].t().contiguous()
+    #             new_xyz = (new_xyz + sel_means.repeat(N, 1)).t().contiguous()
+    #             new_scaling = self.scaling_inverse_activation(
+    #                 sel_scales.repeat(1, N) / (0.8 * N))
+    #             new_rotation = params_dict["quats"][:, split_mask].repeat(1, N)
+    #             new_features = params_dict["sh"][:, :, split_mask].repeat(1, 1, N)
+    #         else:
+    #             sel_scales = scaling_vals[split_mask]                    # [M, 3]
+    #             stds = sel_scales.repeat(N, 1)                           # [N*M, 3]
+    #             samples = torch.normal(mean=torch.zeros_like(stds), std=stds)
+    #             sel_quats = params_dict["quats"][split_mask].contiguous()
+    #             rots = build_rotation(sel_quats).repeat(N, 1, 1)
+    #             new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1)
+    #             sel_means = params_dict["means"][split_mask].contiguous()
+    #             new_xyz = (new_xyz + sel_means.repeat(N, 1)).contiguous()
+    #             new_scaling = self.scaling_inverse_activation(
+    #                 sel_scales.repeat(N, 1) / (0.8 * N))
+    #             new_rotation = params_dict["quats"][split_mask].repeat(N, 1)
+    #             new_features = params_dict["sh"][split_mask].repeat(N, 1, 1)
+    #         split_tensors = {
+    #             "means": new_xyz, "sh": new_features,
+    #             "opacities": params_dict["opacities"][split_mask].repeat(N),
+    #             "scales": new_scaling, "quats": new_rotation,
+    #         }
+    #         for name in ("features_do", "features_ro"):
+    #             if name in params_dict:
+    #                 split_tensors[name] = (
+    #                     params_dict[name][split_mask].repeat(N, 1, 1) / N)
+    #
+    #     # ---- 合并（clones 在前，与融合版输出顺序一致）----
+    #     merged = dict(clone_tensors) if clone_tensors else None
+    #     if split_tensors:
+    #         if merged is None:
+    #             merged = dict(split_tensors)
+    #         else:
+    #             for k, v in split_tensors.items():
+    #                 merged[k] = self._cat_n(merged[k], v, k)
+    #     print(f"[DENSIFY][torch grow] clones={n_clone} splits={n_split} "
+    #           f"added={n_clone + 2 * n_split} layout={'cf' if cf else 'nf'}", flush=True)
+    #     return merged
 
-        scaling_vals = scaling_activation(params_dict["scales"])
+    def compute_densify_split_fused(self, params_dict, clone_mask, split_mask,
+                                    scaling_activation):
+        """Fused grow via the A5 `densify_split` kernel.
+
+        Call convention follows the CBS reference pipeline
+        (`compute_densify_long_axis_split`, cbs_MetaGaussianSplat): the kernel
+        takes channel-first raw params + activated scales, bool masks as uint8
+        views and standard-normal noise, and emits the appended Gaussians in
+        the stable order `clones | first children | second children` (m =
+        clones + 2*splits). N-first splats are converted in/out here.
+
+        Normal (noise) split mode: long_axis=0, edc=0 — identical geometry to
+        the previous torch path (child scale = scales/1.6, child mean =
+        mean + R @ (noise * scales), opacity unchanged), so only the Vi
+        convention changes: do/ro are copied as-is (reference behaviour)
+        instead of the old parent-halving.
+        """
         cf = bool(self._CHANNEL_FIRST_PARAMS)
-        scale_max = (torch.max(scaling_vals, dim=0).values if cf
-                     else torch.max(scaling_vals, dim=-1).values)
-        selected_pts_mask = torch.logical_and(
-            selected_pts_mask, scale_max > self.percent_dense * scene_extent)
+        n = self._get_n(params_dict["means"], "means")
+        clones = int(clone_mask.sum(dtype=torch.int32).item())
+        splits = int(split_mask.sum(dtype=torch.int32).item())
+        m = clones + 2 * splits
+        if m == 0:
+            return None
 
+        # ---- kernel inputs (channel-first raw params) ----
         if cf:
-            sel_scales = scaling_vals[:, selected_pts_mask]                     # [3, M]
-            stds = sel_scales.repeat(1, N)                                       # [3, N*M]
-            samples = torch.normal(mean=torch.zeros_like(stds), std=stds)
-            sel_quats = params_dict["quats"][:, selected_pts_mask].t().contiguous()
-            rots = build_rotation(sel_quats).repeat(N, 1, 1)
-            new_xyz = torch.bmm(rots, samples.t().unsqueeze(-1)).squeeze(-1)
-            sel_means = params_dict["means"][:, selected_pts_mask].t().contiguous()
-            new_xyz = (new_xyz + sel_means.repeat(N, 1)).t().contiguous()       # [3, N*M]
-            new_scaling = self.scaling_inverse_activation(sel_scales.repeat(1, N) / (0.8 * N))
-            new_rotation = params_dict["quats"][:, selected_pts_mask].repeat(1, N)
-            new_features = params_dict["sh"][:, :, selected_pts_mask].repeat(1, 1, N)
+            means = params_dict["means"].contiguous()          # [3, N]
+            quats = params_dict["quats"].contiguous()          # [4, N]
+            raw_scales = params_dict["scales"].contiguous()    # [3, N]
+            dc = params_dict["sh"][:1].contiguous()            # [1, 3, N]
+            sh = params_dict["sh"][1:].contiguous()            # [K-1, 3, N]
         else:
-            sel_scales = scaling_vals[selected_pts_mask]                        # [M, 3]
-            stds = sel_scales.repeat(N, 1)                                       # [N*M, 3]
-            samples = torch.normal(mean=torch.zeros_like(stds), std=stds)
-            sel_quats = params_dict["quats"][selected_pts_mask].contiguous()
-            rots = build_rotation(sel_quats).repeat(N, 1, 1)
-            new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1)
-            sel_means = params_dict["means"][selected_pts_mask].contiguous()
-            new_xyz = (new_xyz + sel_means.repeat(N, 1)).contiguous()           # [N*M, 3]
-            new_scaling = self.scaling_inverse_activation(sel_scales.repeat(N, 1) / (0.8 * N))
-            new_rotation = params_dict["quats"][selected_pts_mask].repeat(N, 1)
-            new_features = params_dict["sh"][selected_pts_mask].repeat(N, 1, 1)
+            means = params_dict["means"].t().contiguous()      # [N,3] -> [3,N]
+            quats = params_dict["quats"].t().contiguous()      # [N,4] -> [4,N]
+            raw_scales = params_dict["scales"].t().contiguous()
+            dc = params_dict["sh"][:, :1, :].permute(1, 2, 0).contiguous()
+            sh = params_dict["sh"][:, 1:, :].permute(1, 2, 0).contiguous()
+        scales = scaling_activation(raw_scales)                # [3, N] activated
+        raw_opacity = params_dict["opacities"].reshape(-1, 1)  # [N, 1]
 
+        # Standard-normal noise for the normal split; the kernel multiplies by
+        # the per-Gaussian scales internally. No split -> empty [3, 0].
+        noise = (torch.randn(3, 2 * splits, dtype=torch.float32, device=means.device)
+                 if splits > 0 else
+                 torch.zeros(3, 0, dtype=torch.float32, device=means.device))
+
+        # Vi coefficients: the kernel copies them as-is; the appended tensors
+        # are rebuilt from parent copies below (same result, and keeps the
+        # torch-side N-first [N, K, 3] layout with the untouched channels 1/2).
+        # Empty [0, 1, N] inputs are the ABI-documented form (see
+        # tests/ops/test_densify_split.py).
+        empty_vi = raw_scales.new_zeros((0, 1, n))
+
+        om, oq, os_, oo, odc, osh, _odo, _oro = _C.densify_split(
+            means, quats, raw_scales, raw_opacity,
+            scales, raw_opacity,
+            dc, sh,
+            empty_vi, empty_vi,
+            clone_mask.view(torch.uint8).contiguous(),
+            split_mask.view(torch.uint8).contiguous(),
+            noise,
+            clones, splits,
+            0, 0,     # long_axis=0 (noise split), edc=0
+        )
+
+        # ---- back to the splats layout ----
+        if cf:
+            new_means, new_quats, new_scales = om, oq, os_
+            new_sh = torch.cat((odc, osh), dim=0)              # [K, 3, M]
+        else:
+            new_means = om.t().contiguous()                    # [M, 3]
+            new_quats = oq.t().contiguous()                    # [M, 4]
+            new_scales = os_.t().contiguous()                  # [M, 3]
+            new_sh = torch.cat((odc.permute(2, 0, 1),          # [M, 1, 3]
+                                osh.permute(2, 0, 1)), dim=1)  # [M, K, 3]
         new_tensors = {
-            "means": new_xyz, "sh": new_features,
-            "opacities": params_dict["opacities"][selected_pts_mask].repeat(N),
-            "scales": new_scaling, "quats": new_rotation,
+            "means": new_means, "quats": new_quats,
+            "scales": new_scales, "opacities": oo.reshape(-1),
+            "sh": new_sh,
         }
-        # Split children share the parent's Vi coefficients.
+        # Vi coefficients copy as-is (kernel / reference convention), in the
+        # kernel output order clones | first children | second children.
         for name in ("features_do", "features_ro"):
             if name in params_dict:
-                new_tensors[name] = (
-                    params_dict[name][selected_pts_mask].repeat(N, 1, 1) / N)
+                sel = params_dict[name][split_mask]
+                new_tensors[name] = torch.cat(
+                    (params_dict[name][clone_mask], sel, sel), dim=0)
 
-        self.densification_postfix(optimizers, params_dict, new_tensors)
-
-        prune_filter = torch.cat((
-            selected_pts_mask,
-            torch.zeros(N * int(selected_pts_mask.sum()), device=self.device, dtype=bool),
-        ))
-        self.prune_points(optimizers, params_dict, prune_filter)
-
-    def densify_and_clone(self, optimizers, params_dict, grads, grad_threshold,
-                          scene_extent, scaling_activation):
-        selected_pts_mask = torch.norm(grads, dim=-1) >= grad_threshold
-        scaling_vals = scaling_activation(params_dict["scales"])
-        cf = bool(self._CHANNEL_FIRST_PARAMS)
-        scale_max = (torch.max(scaling_vals, dim=0).values if cf
-                     else torch.max(scaling_vals, dim=-1).values)
-        selected_pts_mask = torch.logical_and(
-            selected_pts_mask, scale_max <= self.percent_dense * scene_extent)
-
-        new_tensors = {
-            "means": self._select(params_dict["means"], "means", selected_pts_mask),
-            "sh": self._select(params_dict["sh"], "sh", selected_pts_mask),
-            "opacities": params_dict["opacities"][selected_pts_mask],
-            "scales": self._select(params_dict["scales"], "scales", selected_pts_mask),
-            "quats": self._select(params_dict["quats"], "quats", selected_pts_mask),
-        }
-        # The clone shares the Vi with the parent: halve the parent's
-        # coefficients in place (keep the Parameter / grad hook alive).
-        sel = selected_pts_mask.unsqueeze(-1).unsqueeze(-1)
-        for name in ("features_do", "features_ro"):
-            if name in params_dict:
-                with torch.no_grad():
-                    parent = params_dict[name]
-                    parent.data = torch.where(sel, parent.data / 2, parent.data)
-                new_tensors[name] = params_dict[name][selected_pts_mask]
-
-        self.densification_postfix(optimizers, params_dict, new_tensors)
+        print(f"[DENSIFY][fused densify_split] clones={clones} splits={splits} "
+              f"added={m} layout={'cf' if cf else 'nf'}", flush=True)
+        return new_tensors
 
     @torch.no_grad()
     def densify_and_prune(self, optimizers, params_dict, top_k, extent, scaling_activation):
@@ -362,10 +461,26 @@ class CBSADCStrategy:
                 threshold_grad = 0.0
             else:
                 threshold_grad = torch.topk(grad_norms, top_k)[0][-1].item()
-            self.densify_and_clone(optimizers, params_dict, grads, threshold_grad,
-                                   extent, scaling_activation)
-            self.densify_and_split(optimizers, params_dict, grads, threshold_grad,
-                                   extent, scaling_activation)
+
+            densify_mask = grad_norms >= threshold_grad
+            scales_act = scaling_activation(params_dict["scales"])
+            cf = bool(self._CHANNEL_FIRST_PARAMS)
+            scale_max = (torch.amax(scales_act, dim=0) if cf
+                         else torch.amax(scales_act, dim=-1))
+            clone_mask = densify_mask & (scale_max <= self.percent_dense * extent)
+            split_mask = densify_mask & ~clone_mask
+
+            new_tensors = self.compute_densify_split_fused(
+                params_dict, clone_mask, split_mask, scaling_activation)
+            # torch 实现切换（需同时取消上方 compute_densify_split_torch 注释）：
+            # new_tensors = self.compute_densify_split_torch(
+            #     params_dict, clone_mask, split_mask, scaling_activation)
+            if new_tensors is not None:
+                # Split parents are replaced by their two children; clone
+                # parents stay (reference `densify_and_prune_merge` flow:
+                # prune(remove_mask) then append(new_attribute_dict)).
+                self.prune_points(optimizers, params_dict, split_mask)
+                self.densification_postfix(optimizers, params_dict, new_tensors)
         self._prune_gs(optimizers, params_dict)
         torch.npu.empty_cache()
 

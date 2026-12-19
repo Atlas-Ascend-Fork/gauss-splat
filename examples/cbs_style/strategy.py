@@ -462,7 +462,8 @@ class CBSADCStrategy:
             else:
                 threshold_grad = torch.topk(grad_norms, top_k)[0][-1].item()
 
-            densify_mask = grad_norms >= threshold_grad
+            # 排除零梯度高斯，减少参与计算的高斯球数量以增强性能。
+            densify_mask = (grad_norms >= threshold_grad) & (grad_norms > 0)
             scales_act = scaling_activation(params_dict["scales"])
             cf = bool(self._CHANNEL_FIRST_PARAMS)
             scale_max = (torch.amax(scales_act, dim=0) if cf

@@ -36,6 +36,9 @@ void fused_adam_multi_lr(std::vector<at::Tensor>& params, std::vector<at::Tensor
         TORCH_CHECK(params[i].sizes() == grads[i].sizes(), "param and grad must have same shape at index ", i);
         TORCH_CHECK(params[i].sizes() == exp_avgs[i].sizes(), "param and exp_avg must have same shape at index ", i);
         TORCH_CHECK(params[i].sizes() == exp_avg_sqs[i].sizes(), "param and exp_avg_sq must have same shape at index ", i);
+        TORCH_CHECK(params[i].numel() > 0,
+            "param[", i, "] is empty (numel()==0); fused_adam_multi_lr does not support ",
+            "zero-element tensors, skip empty params before calling");
         TORCH_CHECK(params[i].is_contiguous(), "param[", i, "] must be contiguous");
         TORCH_CHECK(grads[i].is_contiguous(), "grad[", i, "] must be contiguous");
         TORCH_CHECK(exp_avgs[i].is_contiguous(), "exp_avg[", i, "] must be contiguous");

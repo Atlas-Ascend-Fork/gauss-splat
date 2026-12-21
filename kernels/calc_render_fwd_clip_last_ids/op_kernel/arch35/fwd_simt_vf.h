@@ -53,7 +53,7 @@ constexpr uint32_t WARPS_PER_ROW = N_PIXEL_1D / WARP_COLS;
 constexpr uint32_t MAX_TILE_SIZE = 32;              // tile 边长上限（沿用基线）
 constexpr uint32_t NUM_GS_ATTRIBUTES = 10;          // gs 属性维
 constexpr uint32_t GS_ATTR_STRIDE = 16;             // 每行 16 个 float，前 10 列为输入属性
-constexpr uint32_t KERNEL_GS_PER_BATCH = 256;       // 每批高斯数（一次 VF_CALL / 一次协同载入，T12）
+constexpr uint32_t KERNEL_GS_PER_BATCH = 256;       // 每批高斯数（每批调用一次 VF）
 // 满批 256 个高斯，每个分配 4 个相邻线程，正好用满 1024 个线程。每组先并行读前 4 对属性，
 // 再由组内第 0 个线程读最后一对。Ascend 950PR 上对比每个高斯用 1、2、4 个线程，
 // 4 线程在 58 个基础用例上的几何平均加速比最高。
@@ -242,14 +242,14 @@ __simt_callee__ __aicore__ inline T LoadPixelState(bool first, __ubuf__ const T*
 }
 
 // -----------------------------------------------------------------------------
-// FwdSimtCompute 每批调用一次，先协同读取高斯，再逐像素混色。
+// FwdSimtCompute 每批调用一次，首批协同读取高斯，后续批次使用已预取的属性。
 //   [0] tileCoordX / [1] tileCoordY   像素坐标（只读共享，SIMD MTE2 写入）
 //   [2..5] pixOutR/G/B/D              四路输出累加器（读改写，跨批持久化 T4）
 //   [6] lastCumsum / [7] kahanErr     ln 域累积透射率 s / Kahan 补偿 e（读改写）
 //   [8] lastIds                       int32 逐像素最后贡献高斯 id（读改写）
 //   [9] doneMask                      per-pixel done（读改写，跨批持久化）
 //   [10] scalarParams                 5×int64：本批起点/tile 终点/首批标志/calPixel/batchSize
-//   [11] gsAttrBatch                  每行 16 个 float，本批使用前 batchSize 行。第 0～9 列由线程协同载入，
+//   [11] gsAttrBatch                  每行 16 个 float，本批使用前 batchSize 行。第 0～9 列为协同读取或预取的属性，
 //                                     第 10～13 列由本 VF 写入矩形边界，块内同步后各 warp 读取。
 //   [12..14] gs / ids / nGauss        全局属性表、排序列表和有效高斯数。
 //   [15] tileSync                     tile-done/warp 归约联合区段（写）
@@ -289,8 +289,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(THREAD_NUM) inline void FwdSimtCompute(
     const int64_t posBase   = scalarParams[0];               // 本批在排序列表中的起始位置（bwd 同系）
     __ubuf__ int32_t* warpReduce = (__ubuf__ int32_t*)&tileSync[32];  // warp 归约区（紧邻 tile-done 槽）
 
-    LoadGaussianBatch(gs, ids + posBase, nGauss, batchSize, tid, gsAttrBatch);
-    asc_syncthreads();  // 全块共享本批高斯属性。
+    // 首批直接协同读取。后续批次的属性由上一轮 MTE2 预取，并在编排层等待就绪。
+    if (scalarParams[2]) {
+        LoadGaussianBatch(gs, ids + posBase, nGauss, batchSize, tid, gsAttrBatch);
+        asc_syncthreads();
+    }
 
     // 每个高斯只计算一次投影矩形，供本批所有 warp 复用。
     if (static_cast<int64_t>(tid) < batchSize) {

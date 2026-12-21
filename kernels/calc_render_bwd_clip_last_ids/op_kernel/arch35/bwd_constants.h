@@ -88,6 +88,26 @@ constexpr float PER_PIXEL_DONE_THRESHOLD = 1e-4f;     // reserved (FWD done sema
 constexpr int LAST_IDS_UB_FLOATS = 1024;              // lastIdsUb capacity (int32 x 1024)
 
 // ---------------------------------------------------------------------------
+// Y-band (y-projection of alpha >= 1/255 ellipse) fast skip:
+//   gsAttrBatchUb rows have 16-float stride (cols [0,10) valid, [10,16) padding).
+//   Reuse padding cols [10,11] for [yLo, yHi] precomputed once per batch:
+//   alpha >= 1/255 <=> op * exp(quad) >= 1/255 <=> quad >= Q = ln((1/255) / op);
+//   quad = -0.5 * d^T C d >= Q <=> d^T C d <= -2Q => |dy| <= sqrt(-2Q * c0 / det),
+//   where det = c0 * c2 - c1^2.
+//   If a warp's active pixel y-range [minY, maxY] is disjoint from [yLo, yHi],
+//   all active pixels in that warp have alpha < 1/255 and can be skipped uniformly.
+// ---------------------------------------------------------------------------
+constexpr int ATTR_YBAND_LO = 10;             // y-band lower bound (reuses padding col 10)
+constexpr int ATTR_YBAND_HI = 11;             // y-band upper bound (reuses padding col 11)
+constexpr float BAND_Q_MARGIN = 1.0e-3f;      // log-domain safety margin (conservative, never false-skip)
+constexpr float BAND_Y_MARGIN = 1.0e-3f;      // y-projection additive safety margin for fp32 rounding
+constexpr float BAND_RADIUS_SCALE = 1.005f;   // multiplicative safety factor against det cancellation
+constexpr float BAND_MIN_DET_RATIO = 1.0e-4f; // minimum det/(c0*c2) ratio for safe fp32 band bound
+constexpr float BAND_COORD_LIMIT = 1048576.0f; // finite screen/conic bound preventing quadratic Inf/NaN
+constexpr float BAND_INF = 1.0e30f;           // sentinel bound ("do not skip" / empty-band sentinel)
+static_assert(ATTR_YBAND_HI < GS_ATTR_STRIDE, "Y-band slots must fit in GS_ATTR_STRIDE");
+
+// ---------------------------------------------------------------------------
 // GS_BWD_VA_FACTOR switch (compile-time; default ON, revertible/comparable).
 // When 1: factor the per-(pixel,gaussian) vGs 'va' so the four per-channel
 // divisions cumX/oneMinus become one reciprocal inv=1/oneMinus plus multiplies:

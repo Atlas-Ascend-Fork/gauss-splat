@@ -25,13 +25,17 @@ namespace optiling {
 static ge::graphStatus TilingFunc(gert::TilingContext *context)
 {
     // set block size
-    auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    uint32_t coreNum = ascendcPlatform.GetCoreNumAic();
-    if (coreNum == 0) {
-        OP_LOGE(context->GetNodeName(), "GetCoreNumAic() returned 0, platform info abnormal");
+    auto platformInfo = context->GetPlatformInfo();
+    if (platformInfo == nullptr) {
+        OP_LOGE(context->GetNodeName(), "platform info is null");
         return ge::GRAPH_FAILED;
     }
-    context->SetBlockDim(coreNum);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
+    uint32_t coreNum = ascendcPlatform.GetCoreNumAiv();
+    if (coreNum == 0) {
+        OP_LOGE(context->GetNodeName(), "GetCoreNumAiv() returned 0, platform info abnormal");
+        return ge::GRAPH_FAILED;
+    }
     context->SetDynUBufSize(221184);
 
     DensifySplitTilingData tiling;
@@ -84,12 +88,26 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
                 expectSampleCols, long_axis, splits);
         return ge::GRAPH_FAILED;
     }
-    if (fdc != 3 * kdc || fsh != 3 * ksh || fdo != kdo || fro != kro) {
+    if (static_cast<int64_t>(fdc) != 3LL * static_cast<int64_t>(kdc) ||
+        static_cast<int64_t>(fsh) != 3LL * static_cast<int64_t>(ksh) || fdo != kdo || fro != kro) {
         OP_LOGE(context->GetNodeName(),
                 "feature channel mismatch: fdc=%d/kdc=%d fsh=%d/ksh=%d fdo=%d/kdo=%d fro=%d/kro=%d", fdc, kdc, fsh, ksh,
                 fdo, kdo, fro, kro);
         return ge::GRAPH_FAILED;
     }
+    if (blocks <= 0) {
+        OP_LOGE(context->GetNodeName(), "blocks(%d) must be positive, n=%d", blocks, n);
+        return ge::GRAPH_FAILED;
+    }
+    const uint32_t blockDim = coreNum < static_cast<uint32_t>(blocks) ? coreNum : static_cast<uint32_t>(blocks);
+    constexpr uint32_t batchModeSchedule = 1;
+    context->SetBlockDim(blockDim);
+    const auto scheduleRet = context->SetScheduleMode(batchModeSchedule);
+    if (scheduleRet != ge::GRAPH_SUCCESS) {
+        OP_LOGE(context->GetNodeName(), "SetScheduleMode failed");
+        return scheduleRet;
+    }
+
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
 

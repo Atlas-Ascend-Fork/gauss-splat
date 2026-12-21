@@ -214,10 +214,12 @@ class ProjectionThreeDimsGaussianFused(Function):
 
             # Get max compact count from cnt
             cnt_flat = cnt.view(-1).int()
-            max_compact_count = max(1, int(cnt.max().item()))
-            # The kernel walks `dense_indices` with a max_compact_count row stride, so merge
-            # (B, C) and trim to the documented (BC, max_compact_count) shape.
-            dense_indices = dense_indices.reshape(BC, N)[:, :max_compact_count].contiguous()
+            # max_compact_count 在内核中仅作为
+            # dense_indices 的行 stride(每行实际读取列数由 cnt 逐行决定, 见
+            # fully_fused_projection_bwd_vec.h: valid_cols = Min(..., compact_count - row0)),
+            # 直接以 N 为 stride 使用原 buffer, 免去 cnt.max().item() 的设备同步
+            max_compact_count = N
+            dense_indices = dense_indices.reshape(BC, N)
 
         ### alpha max out and grad abs features (independent switches; remap to original dense ids)
         has_alpha = alpha_max is not None

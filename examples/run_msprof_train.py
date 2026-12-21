@@ -13,7 +13,7 @@ SH_DEGREE = int(sys.argv[2]) if len(sys.argv) > 2 else 0
 PERF_STEPS = int(sys.argv[3]) if len(sys.argv) > 3 and MODE == 'backward' else 10
 
 HERE = os.path.dirname(os.path.abspath(__file__))  # examples/arch35
-CKPT_DIR = 'checkpoints'
+CKPT_DIR = os.path.join(HERE, 'checkpoints')
 
 CKPT_LEVELS = [
     (200_000, 'ckpt_31_rank0_20w.pt'),
@@ -140,10 +140,23 @@ def main():
         all_results[ckpt_name] = res
         print(f'  {ckpt_name}: {res}', flush=True)
 
+    failed = [name for name, res in all_results.items() if 'error' in res]
+    if len(failed) == len(CKPT_LEVELS):
+        status = 'all_failed'
+    elif failed:
+        status = 'partial'
+    else:
+        status = 'ok'
+    all_results['_batch_status'] = {'status': status, 'failed': failed}
+
     out_json = os.path.join(BASE_OUT, f'{MODE}_results.json')
     with open(out_json, 'w') as f:
         json.dump(all_results, f, indent=2)
-    print(f'\nSaved {out_json}')
+    print(f'\nBatch status: {status} (failed {len(failed)}/{len(CKPT_LEVELS)})')
+    print(f'Saved {out_json}')
+
+    if status == 'all_failed':
+        sys.exit(1)
 
 
 if __name__ == '__main__':

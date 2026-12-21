@@ -34,6 +34,7 @@ at::Tensor spherical_harmonics_forward(at::Tensor& dirs, at::Tensor& coeffs, int
     // Pure channel-first op: dirs [B,3,N], coeffs [B,K,C,N]. The channel count C is
     // generic in the aclnn kernel (3 for RGB colors, 1 for the CBS view-importance
     // coefficients); the output has the same channel count.
+    TORCH_CHECK(degrees_to_use >= 0 && degrees_to_use <= 4, "degrees_to_use must be in [0, 4].");
     uint32_t coeffsNum = coeffs.sizes()[1];
     int64_t channelNum = coeffs.sizes()[2];
     if ((degrees_to_use + 1) * (degrees_to_use + 1) > coeffsNum) {
@@ -47,6 +48,8 @@ at::Tensor spherical_harmonics_forward(at::Tensor& dirs, at::Tensor& coeffs, int
         "The second dimension of Dirs Tensor Must be 3.");
     TORCH_CHECK(channelNum >= 1,
         "The third dimension of Coeffs Tensor Must be >= 1.");
+    TORCH_CHECK(coeffs.sizes()[0] == batchSize, "dirs and coeffs batch size mismatch.");
+    TORCH_CHECK(coeffs.sizes()[3] == gaussianNum, "dirs and coeffs gaussian count mismatch.");
 
     at::Tensor output = at::zeros({batchSize, channelNum, gaussianNum},
                                   dirs.options().dtype(at::kFloat));

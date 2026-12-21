@@ -17,7 +17,7 @@
 // DESIGN-BRANCH-0.md §3–§5；单分支 tilingKey=0 simt-universal，kernel 模板
 // 无参、binary 实例数 = 1）。
 //
-// 每个核依次处理分配到的 tile。每批调用一次 VF，由线程协同载入高斯并逐像素混色。
+// 每个核依次处理分配到的 tile。每批调用一次 VF，首批由线程协同载入高斯，后续批次由 MTE2 预取。
 // 批循环结束后合成可选背景、计算 alpha 并写回六路输出。
 // workspace = 0（无跨核交换，核间 tile 分区互斥）。
 // =============================================================================
@@ -26,13 +26,17 @@
 
 using namespace AscendC;
 
-// 单 buffer UB 布局总字节数（DESIGN-BRANCH-0.md §4 逐段字节账合计；
-// InitBuffer 按 120KB 全额申请，本常量仅作容量校验口径）。
-// bg_color 特性复用既有 4KB Exp 保留位（36864B）存放背景色；alpha 追加 4KB。
-constexpr uint32_t UB_LAYOUT_BYTES = 62688;
+// 保留像素状态和首批属性的原有布局，在 alpha 后追加第二个属性槽和两批 ID。
+constexpr uint32_t SECOND_ATTR_OFFSET = 62688;
+constexpr uint32_t FIRST_IDS_OFFSET = SECOND_ATTR_OFFSET + KERNEL_GS_PER_BATCH * GS_ATTR_STRIDE * sizeof(float);
+constexpr uint32_t IDS_BATCH_BYTES = KERNEL_GS_PER_BATCH * sizeof(int64_t);
+constexpr uint32_t SECOND_IDS_OFFSET = FIRST_IDS_OFFSET + IDS_BATCH_BYTES;
+constexpr uint32_t UB_LAYOUT_BYTES = SECOND_IDS_OFFSET + IDS_BATCH_BYTES;
+static_assert(UB_LAYOUT_BYTES <= 120 * 1024);
+static_assert(GS_ATTR_STRIDE <= 2 * NUM_GS_ATTRIBUTES);  // 非末行搬运最多跨入下一行。
 
 // =============================================================================
-// CalcRenderFwdClipLastidsKernel — SIMD 侧编排类（单 buffer，无 ping-pong；像素级
+// CalcRenderFwdClipLastidsKernel — SIMD 侧编排类（高斯属性与 ID 双缓冲；像素级
 // 数学全部下沉 VF 线程体 fwd_simt_vf.h，编排类只做「阶段化流水线 + 批循环 +
 // VF 启动 + 批尾判定 + 六路写回」；Kernel.md §2 类声明逐成员对齐）
 // =============================================================================
@@ -47,6 +51,10 @@ public:
     __aicore__ inline void Finish();                     // 末事件令牌消化（事件配对平衡）
 
 private:
+    __aicore__ inline void PrefetchNextBatch(int64_t next, int64_t tileEnd, bool& useAlt);
+    __aicore__ inline void PrefetchBatch(int64_t start, int64_t batchSize,
+                                         LocalTensor<float>& attrUb, LocalTensor<int64_t>& idsUb);
+
     __aicore__ inline void UbBuffInit(TPipe* pipe);      // 单 buffer UB 布局（T4）
     __aicore__ inline void Process(int64_t tileIdx);     // 逐 tile 阶段化流水线（§5）
     __aicore__ inline void CopyOutTile(GlobalTensor<float> &colorRGm, GlobalTensor<float> &colorGGm,
@@ -70,7 +78,7 @@ private:
     TEventID mte3Mte2Id_;      // 单 buffer 跨 tile 串行点（上一 tile 写回 → 本 tile 载入）
     TEventID mte2VId_;         // MTE2 → V（数据搬运 → VF 计算）
     TEventID vMte3Id_;         // V → MTE3（VF 计算/清零 → 写回）
-    TEventID mte2SId_;         // MTE2 → S（背景色载入 → Scalar 读）
+    TEventID mte2SId_;         // MTE2 → S（背景色或预取 ID 载入 → Scalar 读）
     TEventID vSId_;            // V → S（VF 写 tileDone → Scalar 读）
     TEventID sVId_;            // S → V（Scalar 写参数/复位 → VF 读）
     // ===== GM 绑定（4 个必选输入、可选背景色和 6 个输出；color 按 R/G/B 三平面基地址拆分）=====
@@ -104,7 +112,10 @@ private:
     LocalTensor<uint8_t> doneMaskUb_;     // per-pixel done（跨 VF 调用持久化）
     LocalTensor<int64_t> scalarParamsUb_; // 5×int64：本批起点/tile 终点/首批标志/calPixel/batchSize
     LocalTensor<float> bgColorUb_;        // [3] 背景色（复用原 Exp 保留位，4KB 槽，32B 对齐）
-    LocalTensor<float> gsAttrBatchUb_;    // 256 高斯 × 16 float 协同载入区（T12）
+    LocalTensor<float> gsAttrBatchUb_;    // 首批协同载入，之后与第二个属性槽交替使用
+    LocalTensor<float> gsAttrBatchAltUb_;
+    LocalTensor<int64_t> gsIdsBatchUb_;
+    LocalTensor<int64_t> gsIdsBatchAltUb_;
     LocalTensor<uint8_t> tileDoneUb_;     // tile-done 标志：SIMT VF 写、SIMD Scalar 读
     LocalTensor<int32_t> warpReduceUb_;   // 32 warp × int32 归约暂存
     // ===== 背景色特性状态 =====
@@ -198,7 +209,7 @@ CalcRenderFwdClipLastidsKernel::Init(GM_ADDR gs, GM_ADDR tileCoords, GM_ADDR off
 // -----------------------------------------------------------------------------
 // UbBuffInit — 单 buffer UB 布局（Kernel.md §4 / DESIGN-BRANCH-0.md §4 逐段字节账）：
 // TBuf VECCALC 一次性 120KB（= ubSize 248KB − DCache 预留 128KB；容量校验在入口
-// 按 TilingData.ubSize 完成），各区段合计 62688B，各段基址 32B 对齐
+// 按 TilingData.ubSize 完成），各区段合计 83168B，各段基址 32B 对齐
 // （scalarParamsUb_ 取 64B 槽：40B 有效 + 24B padding，保证 gsAttrBatchUb_ 32B
 // 基址——API.md §3 回改 F1；warpReduceUb_ 紧邻 tileDoneUb_ 32B 槽之后，与 VF 内
 // tileSync[32] 联合区段一致）。
@@ -222,12 +233,14 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::UbBuffInit(TPipe* pipe)
     doneMaskUb_    = ub[40960].ReinterpretCast<uint8_t>();// 40960B，1KB：uint8×1024 per-pixel done
     scalarParamsUb_ = ub[41984].ReinterpretCast<int64_t>();// 41984B，64B 槽：5×int64(40B) + 24B padding
     gsAttrBatchUb_ = ub[42048].ReinterpretCast<float>();  // 42048B，16KB：256 高斯 × 16 float
-    // VF 直接读取 GM 中的 ID，省去 256 × sizeof(int64_t) = 2048B 的 ID 缓冲区。
     // 后三段按字节紧接属性区末尾（42048 + 256 × 16 × 4 = 58432），保持 warpReduce 位于 tileSync + 32。
     tileDoneUb_    = ub[58432].ReinterpretCast<uint8_t>();// 58432B，32B 槽（1 有效）：tile-done 标志
     warpReduceUb_  = ub[58464].ReinterpretCast<int32_t>();// 58464B，128B：32 warp × int32 归约暂存
     alpha_ = ub[58592].ReinterpretCast<float>();          // 58592B，4KB：逐像素 alpha = 1 - T_K
-    // 合计 62688B ≈ 61.2KB ≤ 120KB 可用 UB（T4；alpha 追加 4KB，其余复用既有布局）
+    gsAttrBatchAltUb_ = ub[SECOND_ATTR_OFFSET].ReinterpretCast<float>();
+    gsIdsBatchUb_ = ub[FIRST_IDS_OFFSET].ReinterpretCast<int64_t>();
+    gsIdsBatchAltUb_ = ub[SECOND_IDS_OFFSET].ReinterpretCast<int64_t>();
+    // 合计 83168 B，仍在 120 KiB 的 TBuf 中。
 }
 
 // -----------------------------------------------------------------------------
@@ -270,7 +283,7 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Finish()
 // Process — 逐 tile 阶段化流水线（Kernel.md §5；SIMD 侧编排，像素数学在 VF）：
 //   阶段 0 段界与 tile 平面视图 → 阶段 1 载像素坐标（MTE2）→ 阶段 2 等待坐标就绪
 //   → 阶段 3 空 tile 快速路径（P1）→ 阶段 4 批循环（P2/P3，256 高斯/批；4a 批参数
-//   下发 / 4b～4c VF 内协同载入并混色 / 4d tile-done 判定 P4）→ 阶段 5 六路写回。
+//   下发 / 4b～4c VF 混色与下一批预取 / 4d tile-done 判定 P4）→ 阶段 5 六路写回。
 // -----------------------------------------------------------------------------
 __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
 {
@@ -343,6 +356,7 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
 
     // ===== 阶段 4：批循环（P2 单批 / P3 多批；256 高斯/批，KERNEL_GS_PER_BATCH）=====
     tileDoneUb_.SetValue(0, (uint8_t)0);             // tile-done 复位（S 写 → V 读，4c 前 S_V 保证）
+    bool useAlt = false;
     int64_t i = prevOffset;
     while (i < currOffset) {
         int64_t batchSize = (currOffset - i < (int64_t)KERNEL_GS_PER_BATCH)
@@ -356,7 +370,7 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
         scalarParamsUb_.SetValue(2, i == prevOffset);
         scalarParamsUb_.SetValue(3, calPixel_);
         scalarParamsUb_.SetValue(4, batchSize);
-        // 4b～4c. 参数写入完成后启动 VF，由线程直接读取高斯 ID 和属性。
+        // 4b～4c. 参数写入完成后启动 VF，首批由线程读取高斯 ID 和属性。
         SetFlag<HardEvent::S_V>(sVId_);
         WaitFlag<HardEvent::S_V>(sVId_);
         __ubuf__ float*    tileCoordXPtr   = (__ubuf__ float*)tileCoordX_.GetPhyAddr();
@@ -370,12 +384,14 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
         __ubuf__ int32_t*  lastIdsPtr      = (__ubuf__ int32_t*)lastIds_.GetPhyAddr();
         __ubuf__ uint8_t*  doneMaskPtr     = (__ubuf__ uint8_t*)doneMaskUb_.GetPhyAddr();
         __ubuf__ int64_t*  scalarParamsPtr = (__ubuf__ int64_t*)scalarParamsUb_.GetPhyAddr();
-        __ubuf__ float*    gsAttrBatchPtr  = (__ubuf__ float*)gsAttrBatchUb_.GetPhyAddr();
+        __ubuf__ float*    gsAttrBatchPtr  =
+            (__ubuf__ float*)(useAlt ? gsAttrBatchAltUb_.GetPhyAddr() : gsAttrBatchUb_.GetPhyAddr());
         __ubuf__ uint8_t*  tileSyncPtr     = (__ubuf__ uint8_t*)tileDoneUb_.GetPhyAddr();
         asc_vf_call<FwdSimtCompute>(AscendC::Simt::Dim3(THREAD_NUM),
             tileCoordXPtr, tileCoordYPtr, pixOutRPtr, pixOutGPtr, pixOutBPtr, pixOutDPtr,
             lastCumsumPtr, errorPtr, lastIdsPtr, doneMaskPtr, scalarParamsPtr,
             gsAttrBatchPtr, gsGm_.GetPhyAddr(), gsIdsGm_.GetPhyAddr(), nGauss_, tileSyncPtr);
+        PrefetchNextBatch(i + batchSize, currOffset, useAlt);
         // V → S：Scalar 等 VF 完成（下一批 4a 覆写 scalarParams / 4d 读 tileDone 的前置）
         SetFlag<HardEvent::V_S>(vSId_);
         WaitFlag<HardEvent::V_S>(vSId_);
@@ -420,6 +436,74 @@ __aicore__ inline void CalcRenderFwdClipLastidsKernel::Process(int64_t tileIdx)
     WaitFlag<HardEvent::V_MTE3>(vMte3Id_);
     CopyOutTile(tileColorRGm, tileColorGGm, tileColorBGm, tileDepthGm, tileLastCumsumGm, tileErrorGm, tileLastIdsGm,
                 tileAlphaGm);
+}
+
+// -----------------------------------------------------------------------------
+/**
+ * @brief 在等待当前 VF 前，将下一批高斯预取到另一组 UB 缓冲区并切换读槽。
+ * @param[in] next 下一批在排序列表中的起始下标。
+ * @param[in] tileEnd 当前 tile 在排序列表中的结束下标（不含）。
+ * @param[in,out] useAlt 当前批是否使用第二槽，返回时切换到另一槽。
+ *
+ * 发起预取后，在判断早停前等待 MTE2_V，确保即使提前结束也能安全复用缓冲区。
+ */
+__aicore__ inline void CalcRenderFwdClipLastidsKernel::PrefetchNextBatch(
+    int64_t next, int64_t tileEnd, bool& useAlt)
+{
+    if (next < tileEnd) {
+        const int64_t remaining = tileEnd - next;
+        const int64_t nextSize = remaining < KERNEL_GS_PER_BATCH ? remaining : KERNEL_GS_PER_BATCH;
+        if (useAlt) {
+            PrefetchBatch(next, nextSize, gsAttrBatchUb_, gsIdsBatchUb_);
+        } else {
+            PrefetchBatch(next, nextSize, gsAttrBatchAltUb_, gsIdsBatchAltUb_);
+        }
+        WaitFlag<HardEvent::MTE2_V>(mte2VId_);
+    }
+    useAlt = !useAlt;
+}
+
+/**
+ * @brief 在当前批 VF 混色期间，将下一批高斯的 ID 和属性预取到另一组 UB 缓冲区。
+ * @param[in] start 下一批在排序列表 gsIdsGm_ 中的起始下标。
+ * @param[in] batchSize 下一批的有效 ID 数，范围为 [1, KERNEL_GS_PER_BATCH]。
+ * @param[out] attrUb 按排序列表顺序存放高斯属性，每行占 GS_ATTR_STRIDE 个 float。
+ * @param[out] idsUb 暂存从 start 开始连续搬入的 batchSize 个 ID，供 Scalar 间接寻址。
+ *
+ * 沿用 !179 前的搬运逻辑，参考 !135 的 GatherBatch。先通过 MTE2_S 等待 ID 就绪，
+ * 再由 Scalar 按 ID 逐行发起属性搬运。函数末尾发送 MTE2_V 事件，调用方在批尾
+ * 等待该事件后才能读取或复用预取缓冲区，即使当前批触发 tile 早停也需完成等待。
+ */
+__aicore__ inline void CalcRenderFwdClipLastidsKernel::PrefetchBatch(
+    int64_t start, int64_t batchSize, LocalTensor<float>& attrUb, LocalTensor<int64_t>& idsUb)
+{
+    DataCopyExtParams idsCopy{1, static_cast<uint32_t>(batchSize * sizeof(int64_t)), 0, 0, 0};
+    DataCopyPadExtParams<int64_t> idsPad{false, 0, 0, 0};
+    DataCopyPad(idsUb, gsIdsGm_[start], idsCopy, idsPad);
+    SetFlag<HardEvent::MTE2_S>(mte2SId_);
+    WaitFlag<HardEvent::MTE2_S>(mte2SId_);
+
+    for (int64_t b = 0; b < batchSize; ++b) {
+        const int64_t id = idsUb.GetValue(static_cast<uint32_t>(b));
+        const uint32_t dst = static_cast<uint32_t>(b * GS_ATTR_STRIDE);
+        // 与首批 LoadGaussianBatch 保持一致。负 ID 映射到第 0 行，越界或空表填零。
+        const int64_t row = id < 0 ? 0 : id;
+        if (row >= nGauss_) {
+            Duplicate(attrUb[dst], 0.0f, static_cast<int32_t>(GS_ATTR_STRIDE));
+            continue;
+        }
+        const int64_t src = row * NUM_GS_ATTRIBUTES;
+        if (row + 1 == nGauss_) {
+            // 末行只有 40 B 可读，按实际长度搬入，避免 64 B 定长搬运越过张量末尾。
+            DataCopyExtParams tailCopy{1, static_cast<uint32_t>(NUM_GS_ATTRIBUTES * sizeof(float)), 0, 0, 0};
+            DataCopyPadExtParams<float> tailPad{false, 0, 0, 0};
+            DataCopyPad(attrUb[dst], gsGm_[src], tailCopy, tailPad);
+        } else {
+            // 非末行按 UB 行跨度搬运。额外读入的列不作为高斯属性使用。
+            DataCopy(attrUb[dst], gsGm_[src], static_cast<int64_t>(GS_ATTR_STRIDE));
+        }
+    }
+    SetFlag<HardEvent::MTE2_V>(mte2VId_);
 }
 
 // -----------------------------------------------------------------------------

@@ -97,8 +97,9 @@ constexpr uint32_t BUCKET_ALIGN_ELEMS = 8;
 // ---------------------------------------------------------------------------
 constexpr uint32_t INPUT_BUFFER_NUM = 11;   // 输入属性与 bbox lane 数（7 路属性 + 4 路 bbox）
 constexpr uint32_t COMPUTE_BUFFER_NUM = 11; // 压缩输出与中间计算/表搬运复用 lane 数
+constexpr uint32_t INPUT_GROUP_NUM = 2;     // 优化点4(issue#100): Phase B bucket 输入双缓冲组数
 constexpr uint32_t UB_GAUSS_LANE_NUM =
-    INPUT_BUFFER_NUM + 1 + COMPUTE_BUFFER_NUM + 1; // 24 路按批缩放 lane（含 Mask 1 路 + GatherIndex 1 路）
+    INPUT_BUFFER_NUM * INPUT_GROUP_NUM + 1 + COMPUTE_BUFFER_NUM + INPUT_GROUP_NUM; // 36 路按批缩放 lane
 constexpr uint32_t TILE_SUM_BUF_ELEMS = 512; // Phase B tile_sum 攒批写回 buffer 容量（512 个 int32 = 2048 B）
 constexpr uint32_t COUNT_ACC_ROW_CAP = 384; // Phase A1/A3 tile 行滑动窗口 buffer 容量（单窗最多 384 行 = 1536 B）
 constexpr uint32_t FIXED_UB_BYTES = TILE_SUM_BUF_ELEMS * sizeof(int32_t) + COUNT_ACC_ROW_CAP * sizeof(float);

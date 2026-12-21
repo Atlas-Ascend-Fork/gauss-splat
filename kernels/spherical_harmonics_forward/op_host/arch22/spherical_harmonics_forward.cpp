@@ -10,11 +10,15 @@
 #include "spherical_harmonics_forward_tiling.h"
 #include "register/op_def_registry.h"
 #include "tiling/platform/platform_ascendc.h"
+#include "sh_degree.h"
 
 namespace {
 const uint32_t DIRS_PTR_INDEX = 0;
 const uint32_t COEFFS_PTR_INDEX = 1;
 const uint32_t OUTPUT_PTR_INDEX = 0;
+
+static const int64_t DIRS_DIM = 3;
+static const int64_t COEFFS_DIM = 4;
 
 const uint32_t L2_SH_DEGREE = 2;
 const uint32_t L3_SH_DEGREE = 3;
@@ -58,6 +62,10 @@ static ge::graphStatus TilingForSphericalHarmonicsForward(gert::TilingContext* c
     if (dirsShape == nullptr || coeffsShape == nullptr) {
         return ge::GRAPH_FAILED;
     }
+    if (dirsShape->GetStorageShape().GetDimNum() != DIRS_DIM ||
+        coeffsShape->GetStorageShape().GetDimNum() != COEFFS_DIM) {
+        return ge::GRAPH_FAILED;
+    }
 
     // dirs: [B, 3, N], coeffs: [B, K, C, N], C in [1, 4]
     uint32_t batchSize = dirsShape->GetStorageShape().GetDim(BATCH_DIM_INDEX);
@@ -73,7 +81,14 @@ static ge::graphStatus TilingForSphericalHarmonicsForward(gert::TilingContext* c
     if (attrsPtr == nullptr) {
         return ge::GRAPH_FAILED;
     }
-    int32_t degreeUsed = *(attrsPtr->GetAttrPointer<int32_t>(DEGREE_USED_INDEX));
+    const int32_t *degreePtr = attrsPtr->GetAttrPointer<int32_t>(DEGREE_USED_INDEX);
+    if (degreePtr == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    int32_t degreeUsed = *degreePtr;
+    if (!gsplat_sh::CheckDegree(context->GetNodeName(), degreeUsed)) {
+        return ge::GRAPH_FAILED;
+    }
     uint32_t degreeNum = (degreeUsed + 1) * (degreeUsed + 1);
 
     auto platform = context->GetPlatformInfo();
@@ -166,6 +181,9 @@ static ge::graphStatus InferShape(gert::InferShapeContext* context)
     gert::Shape* outputShape = context->GetOutputShape(OUTPUT_PTR_INDEX);
 
     if (dirsShape == nullptr || coeffsShape == nullptr || outputShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    if (dirsShape->GetDimNum() != DIRS_DIM || coeffsShape->GetDimNum() != COEFFS_DIM) {
         return ge::GRAPH_FAILED;
     }
 

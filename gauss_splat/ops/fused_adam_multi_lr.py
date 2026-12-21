@@ -28,8 +28,27 @@ def fused_adam_multi_lr_step_batch(
     """Batch FusedAdamMultiLr step: process multiple param tensors in a single kernel launch.
 
     Each tensor can have a different lr. All tensors must share the same
-    beta1/beta2/eps/weight_decay/step.
+    beta1/beta2/eps/weight_decay/step. Zero-element tensors are skipped as a
+    no-op since the kernel tiling rejects them.
     """
+    lengths = (len(params), len(grads), len(exp_avgs), len(exp_avg_sqs), len(lrs))
+    if len(set(lengths)) != 1:
+        raise ValueError(f"all input lists must have the same length, got {lengths}")
+    if len(params) > _MAX_TENSORS_PER_CALL:
+        raise ValueError(
+            f"at most {_MAX_TENSORS_PER_CALL} tensors per call, got {len(params)}"
+        )
+
+    keep = [i for i, param in enumerate(params) if param.numel() != 0]
+    if not keep:
+        return
+    if len(keep) != len(params):
+        params = [params[i] for i in keep]
+        grads = [grads[i] for i in keep]
+        exp_avgs = [exp_avgs[i] for i in keep]
+        exp_avg_sqs = [exp_avg_sqs[i] for i in keep]
+        lrs = [lrs[i] for i in keep]
+
     _C.fused_adam_multi_lr(params, grads, exp_avgs, exp_avg_sqs, lrs, beta1, beta2, eps, weight_decay, step)
 
 
@@ -105,6 +124,14 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
                     continue
                 if param.grad.is_sparse:
                     raise RuntimeError("NpuFusedAdamMultiLrOptimizer does not support sparse gradients")
+                # 0-element params (e.g. empty embedding tables, shape [0,...]) are
+                # rejected by the kernel tiling; the update is a no-op anyway.
+                if param.numel() == 0:
+                    continue
+                if param.grad.shape != param.shape:
+                    raise RuntimeError(
+                        f"param and grad shape mismatch: {tuple(param.shape)} vs {tuple(param.grad.shape)}"
+                    )
 
                 state = self._get_state(param)
                 state["step"] += 1

@@ -115,7 +115,7 @@ class ADCStrategy(Strategy):
     # (big-on-screen GSs). Decoupled from screen-space SPLIT (which stays off by
     # default) to avoid overgrowth. On NPU this also avoids degenerate gaussians
     # that trigger kernel ERR99999 on outdoor scenes.
-    screen_prune: bool = True
+    screen_prune: bool = False
     # (6) opacity reset toggle. NOTE the recipe's "reset" is an UPPER CAP that prevents
     # opacity from saturating (anti-saturation), NOT the gsplat force-low-to-0.005 reset.
     # gsplat's value=0.01 clamps opacities DOWN to ~0.01 -> blackout -> NPU can't recover.
@@ -345,10 +345,10 @@ class ADCStrategy(Strategy):
         is_prune = torch.sigmoid(params["opacities"].flatten()) < self.prune_opa
         # (3) screen-space pruning (decoupled from screen-split, ungated): prune
         # artifacts / degenerate big-on-screen GSs.
-        if self.screen_prune and state.get("radii") is not None:
+        if (self.screen_prune or step < self.refine_scale2d_stop_iter) and state.get("radii") is not None:
             is_prune = is_prune | (state["radii"] > self.prune_scale2d)
         # (4) prune oversized GSs, but only after the first opacity reset
-        if step > self.reset_every:
+        if self.screen_prune and step > self.reset_every:
             is_too_big = (
                 self._scale_max(params["scales"])
                 > self.prune_scale3d * state["scene_scale"]

@@ -72,6 +72,9 @@ static ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *cont
         depthsShape == nullptr || cntShape == nullptr || tilegridShape == nullptr) {
         return ge::GRAPH_FAILED;
     }
+    if (opacityShape->GetStorageShape().GetDimNum() < 4) {
+        return ge::GRAPH_FAILED;
+    }
 
     uint32_t batchSize = opacityShape->GetStorageShape().GetDim(BATCH_SIZE_INDEX);
     uint32_t cameraNum = opacityShape->GetStorageShape().GetDim(CAMERA_NUM_INDEX);
@@ -82,9 +85,15 @@ static ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *cont
     if (attrsPtr == nullptr) {
         return ge::GRAPH_FAILED;
     }
-    float imageWidth = *(attrsPtr->GetAttrPointer<float>(IMAGE_WIDTH_INDEX));
-    float imageHeight = *(attrsPtr->GetAttrPointer<float>(IMAGE_HEIGHT_INDEX));
-    float tileSize = static_cast<float>(*(attrsPtr->GetAttrPointer<int32_t>(TILE_SIZE_INDEX)));
+    const float *imageWidthPtr = attrsPtr->GetAttrPointer<float>(IMAGE_WIDTH_INDEX);
+    const float *imageHeightPtr = attrsPtr->GetAttrPointer<float>(IMAGE_HEIGHT_INDEX);
+    const int32_t *tileSizePtr = attrsPtr->GetAttrPointer<int32_t>(TILE_SIZE_INDEX);
+    if (imageWidthPtr == nullptr || imageHeightPtr == nullptr || tileSizePtr == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    float imageWidth = *imageWidthPtr;
+    float imageHeight = *imageHeightPtr;
+    float tileSize = static_cast<float>(*tileSizePtr);
 
     auto platform = context->GetPlatformInfo();
     if (platform == nullptr) {
@@ -109,6 +118,9 @@ static ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *cont
     }
     if (tileNumPerLcore == 0) {
         blockDim = blockDim - numLcore;
+    }
+    if (blockDim == 0) {
+        blockDim = 1;
     }
 
     // 确定单核上的高斯球循环次数，避免ub溢出，向上对齐到32B，方便进行搬运。

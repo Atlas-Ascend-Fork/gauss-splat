@@ -609,10 +609,13 @@ public:
         // ── TBuf 分配（24 lane + 3584 B 固定区，与 B·C 和 Rq 无关，与 Host Tiling 逐字节对齐）──
         pipe_ = pipe;
         uint64_t baseBufferSize = static_cast<uint64_t>(gaussNumPerLoop) * FLOAT_SIZE;
-        pipe_->InitBuffer(InputTensorBuffer, static_cast<uint32_t>(baseBufferSize) * INPUT_BUFFER_NUM);
+        pipe_->InitBuffer(InputTensorBuffer,
+                          static_cast<uint32_t>(baseBufferSize) * INPUT_BUFFER_NUM *
+                              INPUT_GROUP_NUM); // 优化点4: 双缓冲组
         pipe_->InitBuffer(MaskTensorBuffer, static_cast<uint32_t>(baseBufferSize));
         pipe_->InitBuffer(ComputingTensorBuffer, static_cast<uint32_t>(baseBufferSize) * COMPUTE_BUFFER_NUM);
-        pipe_->InitBuffer(GatherIndexTensorBuffer, static_cast<uint32_t>(baseBufferSize));
+        pipe_->InitBuffer(GatherIndexTensorBuffer,
+                          static_cast<uint32_t>(baseBufferSize) * INPUT_GROUP_NUM);   // 优化点4: gidx 双缓冲组
         pipe_->InitBuffer(TileSumTensorBuffer, TILE_SUM_BUF_ELEMS * sizeof(int32_t)); // 固定容量计数 lane (2 KB)
         pipe_->InitBuffer(CountAccBuffer, COUNT_ACC_ROW_CAP * sizeof(T)); // 单 view 行窗计数/cursor (1.5 KB)
 
@@ -625,6 +628,10 @@ public:
             CountAccBuffer.Get<T>(); // 单 view 行窗计数/cursor buffer（按 view 流式读写 coreRowCount / bucketOffset）
 
         // ── 事件 ID 预取（A5 规范：FetchEventID 动态获取，禁止硬编码 EVENT_ID）──
+        for (uint32_t g = 0; g < INPUT_GROUP_NUM; ++g) { // 优化点4: bucket 双缓冲组专用事件对
+            evMte2VG2_[g] = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+            evVmte2G2_[g] = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE2));
+        }
         evMte2V_ = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
         evVmte2_ = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE2));
         evVmte3_ = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
@@ -910,8 +917,8 @@ private:
                 cntGaussNum = ClampCnt(cntGM.GetValue(v));
                 ComputingCurGaussNum(cntGaussNum);
                 GetComputeLength(loopIdx);
-                CopyInViewPhase1(loopIdx);
-                GetRect(loopIdx);
+                CopyInViewPhase1Y(loopIdx);
+                GetRectY(loopIdx);
                 for (uint32_t dr = 0; dr < rCnt; ++dr) {
                     const uint32_t r = rBase + dr;
                     const float lo = static_cast<float>(r) * tileSize;
@@ -1124,10 +1131,57 @@ private:
         }
         cntGaussNum = len;
         ComputingCurGaussNum(cntGaussNum);
-        for (uint32_t taskLoopIndex = 0; taskLoopIndex < static_cast<uint32_t>(taskLoop); ++taskLoopIndex) {
-            GetComputeLength(taskLoopIndex);
-            CopyInFromBucket(bcIdx, q, taskLoopIndex);
-            BoundFilterFused(taskLoopIndex, tileGridX, tileGridY);
+        const uint32_t loop2 = static_cast<uint32_t>(taskLoop);
+        const uint32_t pipeEnd2 = (loop2 > 1U) ? (loop2 - 1U) : 0U;
+        // ── 优化点4(issue#100): 批 0..pipeEnd2-1 走双缓冲流水线（满批）──
+        //   批 i+1 的 12 路 MTE2 搬运与批 i 的 Vector 全程重叠；末批（短批）走同步单缓冲。
+        if (pipeEnd2 > 0U) {
+            // 级间同步：上一 tile 末批的 MTE3 写出读毕 + V 队列排空，方可复用组 0
+            SetFlag<HardEvent::MTE3_V>(evMte3V_);
+            WaitFlag<HardEvent::MTE3_V>(evMte3V_);
+            SetFlag<HardEvent::V_MTE2>(evVmte2G2_[0]);
+            WaitFlag<HardEvent::V_MTE2>(evVmte2G2_[0]);
+            GetComputeLength(0U);
+            CopyInFromBucketPP(bcIdx, q, 0U, 0U);
+            SetFlag<HardEvent::MTE2_V>(evMte2VG2_[0]);
+            for (uint32_t i = 0; i < pipeEnd2; ++i) {
+                const uint32_t p = i & 1U;
+                GetComputeLength(i);
+                if (i + 1U < pipeEnd2) {
+                    const uint32_t qg = p ^ 1U;
+                    // 批 i+1 为满批（i+1 < pipeEnd2 ≤ loop2-1），GetComputeLength 后成员值不变（gnl），
+                    // 供预取使用；随后恢复当前批（同为满批，值不变）
+                    GetComputeLength(i + 1U);
+                    if (i + 1U >= INPUT_GROUP_NUM) {
+                        WaitFlag<HardEvent::V_MTE2>(evVmte2G2_[qg]); // 组 qg 的上一批消费完毕
+                    }
+                    CopyInFromBucketPP(bcIdx, q, i + 1U, qg);
+                    SetFlag<HardEvent::MTE2_V>(evMte2VG2_[qg]);
+                    GetComputeLength(i);
+                }
+                WaitFlag<HardEvent::MTE2_V>(evMte2VG2_[p]);
+                inGrpBase_ = p * INPUT_BUFFER_NUM * gaussNumPerLoop;
+                gidxGrpBase_ = p * gaussNumPerLoop;
+                BoundFilterFused(i, tileGridX, tileGridY);
+                inGrpBase_ = 0U;
+                gidxGrpBase_ = 0U;
+                // 本批 MTE3 写出（读组 p 的 gidx lane / ComputingTensor）必须读完，
+                // 之后的 SetFlag<V_MTE2>(p) 才隐含组 p 可被批 i+2 的预取安全覆盖
+                SetFlag<HardEvent::MTE3_V>(evMte3V_);
+                WaitFlag<HardEvent::MTE3_V>(evMte3V_);
+                SetFlag<HardEvent::V_MTE2>(evVmte2G2_[p]);
+            }
+            // 排空：末两批的组释放事件无消费者（保持跨 tile 事件计数平衡）
+            WaitFlag<HardEvent::V_MTE2>(evVmte2G2_[(pipeEnd2 - 1U) & 1U]);
+            if (pipeEnd2 >= INPUT_GROUP_NUM) {
+                WaitFlag<HardEvent::V_MTE2>(evVmte2G2_[((pipeEnd2 - 1U) & 1U) ^ 1U]);
+            }
+        }
+        // 末批（或唯一批）：同步单缓冲路径（短批的 lane 步长与有效长可能 < gaussNumPerLoop）
+        if (loop2 > 0U) {
+            GetComputeLength(loop2 - 1U);
+            CopyInFromBucket(bcIdx, q, loop2 - 1U);
+            BoundFilterFused(loop2 - 1U, tileGridX, tileGridY);
         }
         // 循环结束后 gatherStartIndex 即为本 tile 最终命中总数，供 Process 写入 tile_sum
     }
@@ -1138,6 +1192,30 @@ private:
     //             12 路候选高斯数据，随后进入 BoundFilterFused）。
     //   使用 3 条多 block DataCopyPad（前 6 路 + 后 5 路 → InputTensor，第 12 路 → GatherIndexTensor）。
     // =======================================================================
+    // =======================================================================
+    // 优化点4(issue#100): CopyInFromBucketPP — 流水线版 bucket 批搬运（双缓冲组）。
+    //   与同步版的区别：无前导 MTE3_V / V_MTE2 等待（由调用方的事件链保证），
+    //   搬运完成后不等待，由调用方在消费前 WaitFlag<MTE2_V>(evMte2VG2_[grp])。
+    //   仅用于满批（lane 步长 = gaussNumPerLoop；短批末批走同步单缓冲路径）。
+    // =======================================================================
+    __aicore__ inline void CopyInFromBucketPP(uint32_t bcIdx, uint32_t q, uint32_t taskLoopIndex, uint32_t grp)
+    {
+        const uint32_t grpInBase = grp * INPUT_BUFFER_NUM * gaussNumPerLoop;
+        const uint32_t grpGidxBase = grp * gaussNumPerLoop;
+        const uint32_t batchOffset = taskLoopIndex * gaussNumPerLoop;
+        const uint64_t base = BucketLaneBase(bcIdx, q, 0) + batchOffset;
+        const uint32_t blockLen = curValidLen_ * static_cast<uint32_t>(sizeof(T));
+        const uint32_t srcStride = static_cast<uint32_t>(laneStride_ - curValidLen_) * static_cast<uint32_t>(sizeof(T));
+        DataCopyPadExtParams<T> pad{false, 0, 0, 0};
+        DataCopyExtParams p1{6, blockLen, srcStride, 0, 0};
+        DataCopyPad(InputTensor[grpInBase + taskNumPerCurLoop * IL_MX], gathermaskGM[base], p1, pad);
+        DataCopyExtParams p2{5, blockLen, srcStride, 0, 0};
+        DataCopyPad(InputTensor[grpInBase + taskNumPerCurLoop * IL_DEPTHS],
+                    gathermaskGM[base + SLOT_DEPTHS * laneStride_], p2, pad);
+        DataCopyExtParams p3{1, blockLen, srcStride, 0, 0};
+        DataCopyPad(GatherIndexTensor[grpGidxBase], gathermaskGM[base + SLOT_GIDX * laneStride_], p3, pad);
+    }
+
     __aicore__ inline void CopyInFromBucket(uint32_t bcIdx, uint32_t q, uint32_t taskLoopIndex)
     {
         SetFlag<HardEvent::MTE3_V>(evMte3V_);
@@ -1269,6 +1347,67 @@ private:
         }
         uint32_t valid = cntGaussNum - taskLoopIndex * gaussNumPerLoop;
         curValidLen_ = (valid < taskNumPerCurLoop) ? valid : taskNumPerCurLoop;
+    }
+
+    // =======================================================================
+    // 优化点6(issue#100): PhaseA1 纯 Y 轴变体 — 省去 cov00/means2d.x 的 MTE2 搬入
+    //   与 X 轴开方/clamp 计算（A1 只需 rmin_h/rmax_h 做行计数）。
+    // =======================================================================
+    __aicore__ inline void CopyInViewPhase1Y(uint32_t taskLoopIndex)
+    {
+        uint64_t viewBase = static_cast<uint64_t>(curBcIdx_) * gaussNum;
+        uint64_t taskCopyinIndex = taskLoopIndex * gaussNumPerLoop;
+        SetFlag<HardEvent::MTE3_V>(evMte3V_);
+        WaitFlag<HardEvent::MTE3_V>(evMte3V_);
+        SetFlag<HardEvent::V_MTE2>(evVmte2_);
+        WaitFlag<HardEvent::V_MTE2>(evVmte2_);
+        // 只搬 opacity / cov11（Y 轴半径仅需这两路）
+        CopyGm2UbPad(opacityGM, viewBase + taskCopyinIndex, opacityEnd_, InputTensor[taskNumPerCurLoop * IL_OP],
+                     taskNumPerCurLoop);
+        CopyGm2UbPad(covars2dGM, viewBase * 3 + 2 * gaussNum + taskCopyinIndex, covars2dEnd_,
+                     InputTensor[taskNumPerCurLoop * IL_C01], taskNumPerCurLoop);
+        SetFlag<HardEvent::MTE2_V>(evMte2V_);
+        WaitFlag<HardEvent::MTE2_V>(evMte2V_);
+        // 异步搬 means2d.y（省去 means2d.x）
+        CopyGm2UbPad(means2dGM, viewBase * 2 + gaussNum + taskCopyinIndex, means2dEnd_,
+                     InputTensor[taskNumPerCurLoop * IL_MY], taskNumPerCurLoop);
+    }
+
+    // =======================================================================
+    // 优化点6(issue#100): GetRectY — 只计算 Y 轴 bbox [rmin_h, rmax_h]。
+    //   省去 X 轴 RadiusHeadVF 调用与 X 轴 clamp（w2 仍需计算，暂存 GL_C00）。
+    // =======================================================================
+    __aicore__ inline void GetRectY(uint32_t taskLoopIndex)
+    {
+        constexpr uint32_t vlF32 = GetVecLen() / sizeof(float);
+        uint16_t repeatTimes = static_cast<uint16_t>((taskNumPerCurLoop + vlF32 - 1) / vlF32);
+        // w2（GL_C00）+ Y 轴半径（GL_C11）
+        asc_vf_call<FlashGaussianBuildMaskRadiusHeadVF<T>>(
+            (__ubuf__ T *)ComputingTensor[taskNumPerCurLoop * GL_C00].GetPhyAddr(),
+            (__ubuf__ T *)ComputingTensor[taskNumPerCurLoop * GL_C11].GetPhyAddr(),
+            (__ubuf__ T *)InputTensor[taskNumPerCurLoop * IL_OP].GetPhyAddr(),
+            (__ubuf__ T *)InputTensor[taskNumPerCurLoop * IL_C01].GetPhyAddr(), bbox_mult2, taskNumPerCurLoop,
+            repeatTimes);
+        // Y 轴半高 h = floor(sqrt(cov11*w2) + 1)
+        Adds(ComputingTensor[taskNumPerCurLoop * GL_C11], ComputingTensor[taskNumPerCurLoop * GL_C11], ONE_FLOAT_VALUE,
+             taskNumPerCurLoop);
+        Floor(InputTensor[taskNumPerCurLoop * IL_C01], ComputingTensor[taskNumPerCurLoop * GL_C11], taskNumPerCurLoop);
+        // 等待异步搬运的 means2d.y 就绪
+        SetFlag<HardEvent::MTE2_V>(evMte2V_);
+        WaitFlag<HardEvent::MTE2_V>(evMte2V_);
+        // 只算 Y 轴 rect: clamp(my - h, 0, H-1) / clamp(my + h, 0, H-1)
+        Sub(ComputingTensor[taskNumPerCurLoop * GL_C00], InputTensor[taskNumPerCurLoop * IL_MY],
+            InputTensor[taskNumPerCurLoop * IL_C01], taskNumPerCurLoop);
+        ClampMin(ComputingTensor[taskNumPerCurLoop * GL_C00], ComputingTensor[taskNumPerCurLoop * GL_C00],
+                 ZERO_FLOAT_VALUE, taskNumPerCurLoop);
+        ClampMax(InputTensor[taskNumPerCurLoop * IL_RMIN_H], ComputingTensor[taskNumPerCurLoop * GL_C00],
+                 imageHeight - ONE_FLOAT_VALUE, taskNumPerCurLoop);
+        Add(InputTensor[taskNumPerCurLoop * IL_C01], InputTensor[taskNumPerCurLoop * IL_MY],
+            InputTensor[taskNumPerCurLoop * IL_C01], taskNumPerCurLoop);
+        ClampMin(ComputingTensor[taskNumPerCurLoop * GL_C00], InputTensor[taskNumPerCurLoop * IL_C01], ZERO_FLOAT_VALUE,
+                 taskNumPerCurLoop);
+        ClampMax(InputTensor[taskNumPerCurLoop * IL_RMAX_H], ComputingTensor[taskNumPerCurLoop * GL_C00],
+                 imageHeight - ONE_FLOAT_VALUE, taskNumPerCurLoop);
     }
 
     // =======================================================================
@@ -1442,14 +1581,15 @@ private:
         uint16_t repBound = static_cast<uint16_t>((curValidLen_ + vlF32 - 1) / vlF32);
         asc_vf_call<FlashGaussianBuildMaskBoundMaskVF<T>>(
             (__ubuf__ T *)MaskTensor.GetPhyAddr(),
-            (__ubuf__ T *)InputTensor[taskNumPerCurLoop * IL_RMIN_W].GetPhyAddr(),
-            (__ubuf__ T *)InputTensor[taskNumPerCurLoop * IL_RMIN_H].GetPhyAddr(),
-            (__ubuf__ T *)InputTensor[taskNumPerCurLoop * IL_RMAX_W].GetPhyAddr(),
-            (__ubuf__ T *)InputTensor[taskNumPerCurLoop * IL_RMAX_H].GetPhyAddr(), static_cast<T>(tileGridX),
-            static_cast<T>(tileGridY), static_cast<T>(tileSize), curValidLen_, repBound);
+            (__ubuf__ T *)InputTensor[inGrpBase_ + taskNumPerCurLoop * IL_RMIN_W].GetPhyAddr(),
+            (__ubuf__ T *)InputTensor[inGrpBase_ + taskNumPerCurLoop * IL_RMIN_H].GetPhyAddr(),
+            (__ubuf__ T *)InputTensor[inGrpBase_ + taskNumPerCurLoop * IL_RMAX_W].GetPhyAddr(),
+            (__ubuf__ T *)InputTensor[inGrpBase_ + taskNumPerCurLoop * IL_RMAX_H].GetPhyAddr(),
+            static_cast<T>(tileGridX), static_cast<T>(tileGridY), static_cast<T>(tileSize), curValidLen_, repBound);
 
         // 粗压缩索引：复用已消费完毕的 IL_RMIN_W 暂存粗过滤后的 gidx
-        uint32_t boundHits = CompressSingle(InputTensor[taskNumPerCurLoop * IL_RMIN_W], GatherIndexTensor);
+        uint32_t boundHits =
+            CompressSingle(InputTensor[inGrpBase_ + taskNumPerCurLoop * IL_RMIN_W], GatherIndexTensor[gidxGrpBase_]);
         boundHitsStaging_ = boundHits; // 经 volatile 中转，保证跨 VF 调用的 scalar 值一致
         if (boundHits == 0) {
             return;
@@ -1457,7 +1597,7 @@ private:
 
         // 2. 粗压缩 7 路属性（MX, MY, w2(OP), C00, C01, C11, DEPTHS → GL 0..6）
         boundHits = boundHitsStaging_;
-        CompressLanes(InputTensor[taskNumPerCurLoop * IL_MX], 7, boundHits);
+        CompressLanes(InputTensor[inGrpBase_ + taskNumPerCurLoop * IL_MX], 7, boundHits);
 
         // 3. 精过滤（中心落入 tile 或椭圆与 tile 边相交）
         uint16_t repFine = static_cast<uint16_t>((boundHits + vlF32 - 1) / vlF32);
@@ -1475,8 +1615,8 @@ private:
         constexpr uint32_t vlPair = GetVecLen() / sizeof(T);
         uint16_t repPair = static_cast<uint16_t>((boundHits + vlPair - 1) / vlPair);
         asc_vf_call<FlashGaussianBuildMaskCompressVF<T>>(
-            (__ubuf__ T *)GatherIndexTensor.GetPhyAddr(),
-            (__ubuf__ T *)InputTensor[taskNumPerCurLoop * IL_RMIN_W].GetPhyAddr(),
+            (__ubuf__ T *)GatherIndexTensor[gidxGrpBase_].GetPhyAddr(),
+            (__ubuf__ T *)InputTensor[inGrpBase_ + taskNumPerCurLoop * IL_RMIN_W].GetPhyAddr(),
             (__ubuf__ T *)MaskTensor.GetPhyAddr(), boundHits, repPair);
         // 读取专用寄存器 SPR.AR 中 GatherMask 累计写出的字节数，除以 sizeof(T) 得到精过滤命中高斯数
         uint32_t fineHits = static_cast<uint32_t>(AscendC::Reg::GetSpr<AscendC::SpecialPurposeReg::AR>()) / sizeof(T);
@@ -1495,7 +1635,7 @@ private:
 
         SetFlag<HardEvent::V_MTE3>(evVmte3_);
         WaitFlag<HardEvent::V_MTE3>(evVmte3_);
-        CopyGmRowOut(gaussindexGM, segBase + gatherStartIndex, GatherIndexTensor, copyLength);
+        CopyGmRowOut(gaussindexGM, segBase + gatherStartIndex, GatherIndexTensor[gidxGrpBase_], copyLength);
         CopyGmRowOut(tiledepthsGM, segBase + gatherStartIndex, ComputingTensor[taskNumPerCurLoop * GL_M0], copyLength);
 
         gatherStartIndex += fineHits;
@@ -1621,10 +1761,14 @@ private:
     uint64_t depthsEnd_ = 0;
 
     const FlashGaussianBuildMaskTilingData *td_;
-    event_t evMte2V_; // MTE2 → V（CopyIn 后、Compute 前；Init 经 FetchEventID 赋值）
-    event_t evVmte2_; // V → MTE2（Compute 读毕、下批 CopyIn 重写前，单缓冲复用）
-    event_t evVmte3_; // V → MTE3（压缩 lane 写完、写 GM 前）
-    event_t evMte3V_; // MTE3 → V（写 GM 读毕、下批 V 重写前）
+    event_t evMte2VG2_[INPUT_GROUP_NUM]; // 优化点4: MTE2 → V（bucket 双缓冲组 g 的批数据就绪）
+    event_t evVmte2G2_[INPUT_GROUP_NUM]; // 优化点4: V → MTE2（组 g 消费完毕、可被批 i+2 预取覆盖）
+    uint32_t inGrpBase_ = 0;   // 优化点4: 当前 Phase B 批所在的 InputTensor 组基址（元素偏移）
+    uint32_t gidxGrpBase_ = 0; // 优化点4: 当前批 gidx lane 的组基址（元素偏移）
+    event_t evMte2V_;          // MTE2 → V（CopyIn 后、Compute 前；Init 经 FetchEventID 赋值）
+    event_t evVmte2_;          // V → MTE2（Compute 读毕、下批 CopyIn 重写前，单缓冲复用）
+    event_t evVmte3_;          // V → MTE3（压缩 lane 写完、写 GM 前）
+    event_t evMte3V_;          // MTE3 → V（写 GM 读毕、下批 V 重写前）
 
     float imageWidth;
     float imageHeight;

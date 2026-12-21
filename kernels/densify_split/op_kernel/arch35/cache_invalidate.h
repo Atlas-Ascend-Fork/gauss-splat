@@ -21,10 +21,13 @@ __simt_vf__ __launch_bounds__(1) inline void invalidate_counts_lines(__gm__ int 
 
 __simt_vf__ __launch_bounds__(1) inline void invalidate_bases_lines(__gm__ int *bases, int begin, int end, int blocks)
 {
-    for (int off = begin; off < end; off += CACHE_LINE_INTS) {
+    int row0_start = begin - (begin % CACHE_LINE_INTS);
+    for (int off = row0_start; off < end; off += CACHE_LINE_INTS) {
         asc_dcci_single((__gm__ void *)(bases + off));
     }
-    for (int off = blocks + begin; off < blocks + end; off += CACHE_LINE_INTS) {
+    int row1_begin = blocks + begin;
+    int row1_start = row1_begin - (row1_begin % CACHE_LINE_INTS);
+    for (int off = row1_start; off < blocks + end; off += CACHE_LINE_INTS) {
         asc_dcci_single((__gm__ void *)(bases + off));
     }
 }

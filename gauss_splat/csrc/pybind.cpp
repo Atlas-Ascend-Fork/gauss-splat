@@ -48,6 +48,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("get_batch_render_schedule", &get_batch_render_schedule);
     m.def("weight_loss_fwd", &weight_loss_fwd);
     m.def("weight_loss_bwd", &weight_loss_bwd);
+
+    // quat -> rotation matrix (fwd / bwd): the aclnn symbols only exist in the A5
+    // (arch35) op build, so registration is guarded like the CBS ops above.
+    m.def("quat_to_rotmat_fwd", &quat_to_rotmat_fwd);
+    m.def("quat_to_rotmat_bwd", &quat_to_rotmat_bwd);
 #else
     m.def("calc_render_fwd_double_clip_gsids", &calc_render_fwd_double_clip_gsids);
     m.def("calc_render_bwd_var_clip_gsids", &calc_render_bwd_var_clip_gsids);

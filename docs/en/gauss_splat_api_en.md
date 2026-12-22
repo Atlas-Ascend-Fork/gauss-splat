@@ -416,6 +416,45 @@ lb_sched_tensor = gauss_splat.get_render_schedule_cpp(
 
 ---
 
+### 11. quat_to_rotmat
+
+**Function**: Converts quaternions into 3×3 rotation matrices (A5 / arch35 only), with autograd support. Uses the channel-first layout with `quat` channels ordered as wxyz; degenerate inputs (`norm_sq < 1e-7`) produce the identity matrix in forward and all zeros in backward.
+
+**Location**: `gauss_splat.quat_to_rotmat`; underlying interfaces are `gauss_splat.gsplat_c.quat_to_rotmat_fwd` and `gauss_splat.gsplat_c.quat_to_rotmat_bwd`
+
+**Parameters**:
+
+- `quat` (Tensor): Raw (un-normalized) quaternions, shape (B, 4, N), float32, contiguous NPU tensor; channels `c=0..3` are (w, x, y, z) in order
+- Backward input `v_rotmat` (Tensor): Upstream gradient of the rotation matrix, shape (B, 3, 3, N), float32, contiguous NPU tensor; passed automatically by autograd, or explicitly when calling `gauss_splat.gsplat_c.quat_to_rotmat_bwd(quat, v_rotmat)` directly
+
+**Return Values**:
+
+- `rotmat` (Tensor): Rotation matrix, shape (B, 3, 3, N), float32; `rotmat[b, i, j, n] = R[i][j]`
+- Backward output `v_quat` (Tensor): Quaternion gradient, shape (B, 4, N), float32, channels ordered as wxyz
+
+**Constraints**:
+
+- Only Ascend 950PR/Ascend 950DT (arch35) is supported; other products are not supported
+- Only float32, ND contiguous tensors are supported; empty tensors are not supported; B≥1, N≥1, B·N≤2^31−1; B and N must match across all parameters of the same interface
+- Degenerate semantics: When `norm_sq = w²+x²+y²+z² < 1e-7` (FP32 strict less-than), forward outputs bitwise the identity matrix (diagonal 1.0, off-diagonal +0.0), and backward outputs bitwise all +0.0 (the degenerate branch takes precedence over NaN/Inf propagation)
+- NaN/Inf in the input propagates according to IEEE floating-point rules without special handling (except for the degenerate branch)
+- Autograd support: `quat_to_rotmat` is a `torch.autograd.Function` wrapper; forward calls `quat_to_rotmat_fwd` and saves the raw `quat`, backward calls `quat_to_rotmat_bwd`; non-contiguous inputs are converted to contiguous automatically
+- For details of the underlying aclnn interfaces, see [aclnnQuatToRotmatFwd](kernels/aclnnQuatToRotmatFwd_en.md) and [aclnnQuatToRotmatBwd](kernels/aclnnQuatToRotmatBwd_en.md)
+
+**Example**:
+
+```python
+import torch
+import gauss_splat
+
+quat = torch.randn(2, 4, 17, device="npu", dtype=torch.float32, requires_grad=True)
+rotmat = gauss_splat.quat_to_rotmat(quat)   # (2, 3, 3, 17)
+rotmat.sum().backward()
+print(rotmat.shape, quat.grad.shape)        # (2, 3, 3, 17), (2, 4, 17)
+```
+
+---
+
 ## Data Type Description
 
 ### Tensor Device Requirements

@@ -32,6 +32,8 @@ __all__ = [
     "fused_weight_loss",
     "get_batch_render_schedule_cpp",
     "get_row_render_schedule_cpp",
+    # quat -> rotation matrix (autograd entry), A5/arch35 only.
+    "quat_to_rotmat",
 ]
 
 import os
@@ -63,6 +65,7 @@ from .ops.cube_based_splatting import cube_based_splatting
 from .ops.fused_weight_loss import fused_weight_loss
 from .ops.get_batch_render_schedule import get_batch_render_schedule_cpp
 from .ops.get_row_render_schedule import get_row_render_schedule_cpp
+from .ops.quat_to_rotmat import quat_to_rotmat
 
 
 def has_cbs_support() -> bool:

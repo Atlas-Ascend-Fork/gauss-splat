@@ -34,6 +34,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
 
 at::Tensor quat_scales_to_covars(at::Tensor& quat, at::Tensor& scales);
 
+// quat -> 3x3 rotation matrix (A5/arch35 only): quat (B, 4, N) wxyz -> rotmat (B, 3, 3, N);
+// bwd is its VJP: quat (B, 4, N) + v_rotmat (B, 3, 3, N) -> v_quat (B, 4, N).
+at::Tensor quat_to_rotmat_fwd(const at::Tensor& quat);
+at::Tensor quat_to_rotmat_bwd(const at::Tensor& quat, const at::Tensor& v_rotmat);
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 fully_fused_projection_bwd(
     const at::Tensor &means, const at::Tensor &quats, const at::Tensor &scales, const at::Tensor &conics,

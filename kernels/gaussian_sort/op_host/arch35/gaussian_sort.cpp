@@ -34,9 +34,23 @@ constexpr uint32_t SIZE_OF_FLOAT = 4;
 constexpr uint32_t ALIGN_NUM = 32;
 constexpr uint32_t SORT_TENSOR_NUM = 8;
 constexpr uint32_t WS_TENSOR_NUM = 2;
+constexpr uint32_t VECTOR_BYTES = 256;  // Ascend 950 的向量宽度，与 Kernel 的 GetVecLen() 对应。
+constexpr uint32_t SORT_LANES = VECTOR_BYTES / SIZE_OF_FLOAT;
+// 与 Kernel 入口的 TILING_KEY_IS 保持一致。
+constexpr uint32_t GAUSSIAN_SORT_UB_KEY = 1;
+constexpr uint32_t GAUSSIAN_SORT_GENERAL_KEY = 2;
 }  // namespace
 
 namespace optiling {
+static uint32_t SelectGaussianSortTilingKey(uint32_t maxMaskNum, uint32_t maxSortNum)
+{
+    // 片上路径按完整向量读写，容量向下对齐，确保尾向量不会跨越 UB 分区。
+    const uint32_t maxVectorRecords = maxSortNum / SORT_LANES * SORT_LANES;
+    // 调用方保证 max_tile_gauss 覆盖所有 tile 的有效计数，maxMaskNum 是其对齐后的上界。
+    const bool allInUB = maxMaskNum > 0 && maxMaskNum <= maxVectorRecords;
+    return allInUB ? GAUSSIAN_SORT_UB_KEY : GAUSSIAN_SORT_GENERAL_KEY;
+}
+
 static ge::graphStatus TilingForGaussianSort(gert::TilingContext* context)
 {
     GaussianSortTilingData tiling;
@@ -124,7 +138,7 @@ static ge::graphStatus TilingForGaussianSort(gert::TilingContext* context)
     if (currentWorkspace != nullptr) {
         currentWorkspace[0] = systemWorkspaceSize + userWorkspaceSize;
     }
-    return ge::GRAPH_SUCCESS;
+    return context->SetTilingKey(SelectGaussianSortTilingKey(maxMaskNum, maxSortNum));
 }
 }  // namespace optiling
 

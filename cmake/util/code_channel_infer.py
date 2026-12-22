@@ -77,7 +77,7 @@ def infer_code_channel(params: InfoCodeChanelParams):
     compile_cmd = [shutil.which("ccec"), '-c', '-O3']
     compile_cmd += compile_options
     temp_file_name_tag = "_" + str(os.getpid()) + "_temp.o"
-    dst_file = os.path.join(kernel_meta_dir, kernel_name + temp_file_name_tag)
+    dst_file = os.path.join(params.outdir, params.kernel_name + temp_file_name_tag)
     compile_cmd += [params.src_file, "--cce-aicore-arch={}".format(arch),
                     "--cce-aicore-only", "-o", dst_file,
                     "-mllvm", "-cce-aicore-function-stack-size=16000",
@@ -99,7 +99,7 @@ def infer_code_channel(params: InfoCodeChanelParams):
     (out, _) = proc.communicate()
     if proc.returncode != 0:
         print('get_code_channel objdump error: ', out.decode())
-        msg = "get_code_channel objdump %s error :%s\n" % (src_file, out.decode())
+        msg = "get_code_channel objdump %s error :%s\n" % (params.src_file, out.decode())
         raise Exception(f"get_code_channel objdump error, msg is{msg}")
     os.remove(dst_file)
     lines = out.decode('utf-8').split('\n')

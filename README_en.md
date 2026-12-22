@@ -1,5 +1,7 @@
 # gauss-splat
 
+English | [简体中文](./README.md)
+
 ## Latest News
 
 - [2026/10] Added support for Ascend 950PR/Ascend 950DT products, along with SIMT rendering, FusedSSIM, and other operators.
@@ -65,7 +67,7 @@ python -m pip install --no-deps --force-reinstall dist/*.whl
 
 If pip reports `Defaulting to user installation`, verify `python -m pip --version` points into the activated writable environment. Fix the environment before continuing; mixing user-site and environment packages can load a different torch/torchvision build.
 
-`--python` must match the active environment. Alternatively, replace the last two commands with `python -m pip install . --no-build-isolation` to install for the default architecture. Additional training/evaluation dependencies are listed in Testing below and the [training example](examples/README.md).
+`--python` must match the active environment. Alternatively, replace the last two commands with `python -m pip install . --no-build-isolation` to install for the default architecture. Additional training/evaluation dependencies are listed in Testing below and the [training example](examples/README_en.md).
 
 <details>
 <summary>Missing C++ standard library headers during compilation</summary>
@@ -82,9 +84,9 @@ bash build.sh --python=3.12
 > **Data parsing dependency**: Training examples use `pycolmap>=3.12.6,<5` and `numpy>=1.26.0`.
 >
 > - **x86_64**: `python -m pip install -r examples/requirements.txt` installs the PyPI wheel automatically.
-> - **Linux aarch64 (Atlas A3, etc.)**: PyPI publishes no aarch64 wheel or sdist, so the requirements file skips it. Build and install pycolmap from source as described in the [training example](examples/README.md) (using 3.12.6 as the example version), then run COLMAP data parsing.
+> - **Linux aarch64 (Atlas A3, etc.)**: PyPI publishes no aarch64 wheel or sdist, so the requirements file skips it. Build and install pycolmap from source as described in the [training example](examples/README_en.md) (using 3.12.6 as the example version), then run COLMAP data parsing.
 
-For Atlas A5, build in a matching A5 CANN environment with `bash build.sh --python=3.12 --a5`. See the [training example](examples/README.md).
+For Atlas A5, build in a matching A5 CANN environment with `bash build.sh --python=3.12 --a5`. See the [training example](examples/README_en.md).
 
 After installation, save the Quick Start code outside the project source directory and run it from outside that directory. For example, save the script as `quick_start.py` next to the `gauss-splat` directory, then run:
 
@@ -247,7 +249,7 @@ python -c "import torch, torch_npu, torchvision; from torchvision.ops import nms
 
 `examples/requirements.txt` includes `../requirements-build.txt` via `-r`, reusing its build dependencies and version constraints, and lists only additional example packages. Common dependencies are maintained once; pip reuses installed packages that satisfy the requirements. Installing requirements does not compile gauss-splat, so complete the build and package installation above first.
 
-On Linux aarch64, also install pycolmap as described in “Data parsing dependency”; otherwise training scripts that import `examples/datasets/colmap.py` fail at import with `ModuleNotFoundError`, while the remaining dependencies and `pip check` are unaffected.
+On Linux aarch64, also install pycolmap as described in "Data parsing dependency"; otherwise training scripts that import `examples/datasets/colmap.py` fail at import with `ModuleNotFoundError`, while the remaining dependencies and `pip check` are unaffected.
 
 Constraints cover Python packages, not CANN/driver versions or wheel provenance, so install the framework as instructed above first. The CPU torchvision build is not interchangeable with the original plain PyPI build. For `operator torchvision::nms does not exist`, add `--force-reinstall` to the first command and rerun the checks.
 
@@ -287,8 +289,8 @@ bash tests/kernels/run_kernel_tests.sh     # Run and print results
 - [Python Operator Tests](tests/ops/): Python test code
 - [Host CPU Tests](tests/host/): Pure CPU test code
 - [C++ Operator Tests](tests/kernels/): C++ test code (see the Testing section above for how to run)
-- [Contribution Guide](CONTRIBUTING.md): How to participate in project development
-- [Security Statement](SECURITY.md): Security usage guide
+- [Contribution Guide](CONTRIBUTING_en.md): How to participate in project development
+- [Security Statement](SECURITY_en.md): Security usage guide
 - [License](LICENSE): CANN Open Software License Agreement Version 2.0
 - [SIG](https://gitcode.com/cann/community/tree/master/CANN/sigs/render): CANN community render SIG
 

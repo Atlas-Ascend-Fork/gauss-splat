@@ -1,5 +1,7 @@
 # Atlas A2/A3/A5 3DGS 训练样例
 
+简体中文 | [English](./README_en.md)
+
 本目录是 Atlas A2/A3/A5 的单卡训练与评估流程。
 
 ## 环境与安装

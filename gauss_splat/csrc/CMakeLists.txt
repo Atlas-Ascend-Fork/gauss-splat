@@ -55,7 +55,7 @@ if(BUILD_STAGE EQUAL 2)
                PREFIX ""
                SUFFIX ".so")
 
-  if(${COMPILE_WITH_XLA})
+  if(COMPILE_WITH_XLA)
     target_compile_definitions(gsplat_c PRIVATE COMPILE_WITH_XLA)
   endif()
   target_include_directories(

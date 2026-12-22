@@ -80,12 +80,9 @@ def assert_check(condition, message):
 
 
 def _inv4x4(mat):
-    if mat.shape[-2:] == (4, 4) and os.environ.get("GS_INV4X4_PYTHON", "0") != "1":
-        import numpy as np
-        mat_cpu = mat.detach().cpu().numpy()
-        inv = torch.from_numpy(np.linalg.inv(mat_cpu.copy()))
-        return inv.to(mat.device, mat.dtype)
-    return torch.linalg.inv(mat)
+    if os.environ.get("GS_INV4X4_PYTHON", "0") != "1":
+        return torch.inverse(mat).detach()
+    return torch.inverse(mat)
 
 
 def _validate_inputs(

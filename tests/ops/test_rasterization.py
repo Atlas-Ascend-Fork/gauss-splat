@@ -76,7 +76,7 @@ def _gen_camera(width, height, device='npu'):
 def _golden_rasterization(splats, cam, size, tile_size, active_sh_degree, camera_model):
     width, height = size
     camtoworlds, Ks, render_mode = cam
-    viewmats = torch.linalg.inv(camtoworlds)
+    viewmats = torch.inverse(camtoworlds)
 
     means = splats["means"]
     quats = splats["quats"]

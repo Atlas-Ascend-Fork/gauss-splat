@@ -36,7 +36,6 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     }
     context->SetBlockDim(vector_core_num / 2);
     SET_ATTR_TO_TILING(cal_pixel, int32_t, 11);
-    SET_ATTR_TO_TILING(weight_background, float, 12);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
 
@@ -64,7 +63,6 @@ static ge::graphStatus InferShape(gert::InferShapeContext* context)
     GET_ATTR_BY_IDX(lb_sched_dim, int32_t, 9);
     GET_ATTR_BY_IDX(vector_core_num, int32_t, 10);
     GET_ATTR_BY_IDX(cal_pixel, int32_t, 11);
-    GET_ATTR_BY_IDX(weight_background, float, 12);
     gert::Shape* sort_gather_gauss_idx_shape = context->GetOutputShape(0);
     sort_gather_gauss_idx_shape->AppendDim(batch_size);
     sort_gather_gauss_idx_shape->AppendDim(camera_num);
@@ -194,6 +192,11 @@ public:
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
+        this->Input("weight_background")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND});
         this->Output("sort_gather_gauss_idx")
             .ParamType(REQUIRED)
             .DataType({ge::DT_INT32})
@@ -275,13 +278,9 @@ public:
         this->Attr("cal_pixel")
             .AttrType(REQUIRED)
             .Int(0);
-        this->Attr("weight_background")
-            .AttrType(REQUIRED)
-            .Float(0);
         this->SetInferShape(ge::InferShape).SetInferDataType(ge::InferDataType);
 
         this->AICore().SetTiling(optiling::TilingFunc);
-        this->AICore().AddConfig("ascend910b");
         this->AICore().AddConfig("ascend950");
     }
 };

@@ -35,7 +35,6 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     SET_ATTR_TO_TILING(cal_pixel, int32_t, 11);
     SET_ATTR_TO_TILING(render_channel_num_plus_one, int32_t, 12);
     SET_ATTR_TO_TILING(accuracy_backward, int32_t, 13);
-    SET_ATTR_TO_TILING(weight_background, float, 14);
     // v_alpha 为 OPTIONAL 输入（索引 12）：仅在 alpha 进入 loss 时下发。
     int32_t use_alpha_grad = (context->GetOptionalInputShape(12) != nullptr) ? 1 : 0;
     tiling.set_use_alpha_grad(use_alpha_grad);
@@ -68,7 +67,6 @@ static ge::graphStatus InferShape(gert::InferShapeContext* context)
     GET_ATTR_BY_IDX(cal_pixel, int32_t, 11);
     GET_ATTR_BY_IDX(render_channel_num_plus_one, int32_t, 12);
     GET_ATTR_BY_IDX(accuracy_backward, int32_t, 13);
-    GET_ATTR_BY_IDX(weight_background, float, 14);
     gert::Shape* d_gs_shape = context->GetOutputShape(0);
     d_gs_shape->AppendDim(batch_size);
     d_gs_shape->AppendDim(camera_num);
@@ -165,6 +163,11 @@ public:
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
+        this->Input("weight_background")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND});
         this->Input("opacity")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
@@ -252,9 +255,6 @@ public:
         this->Attr("accuracy_backward")
             .AttrType(REQUIRED)
             .Int(0);
-        this->Attr("weight_background")
-            .AttrType(REQUIRED)
-            .Float(0);
         this->SetInferShape(ge::InferShape).SetInferDataType(ge::InferDataType);
 
         this->AICore().SetTiling(optiling::TilingFunc);

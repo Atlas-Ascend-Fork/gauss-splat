@@ -727,7 +727,7 @@ class Rasterizer:
         bg_color = (config.bg_color if config.bg_color is not None
                     else torch.zeros(3, dtype=torch.float32, device=device))
         weight_background = (gs.weight_background if gs.weight_background is not None
-                             else torch.tensor([0.1], dtype=torch.float32, device=device))
+                             else torch.full((1,), 0.1, dtype=torch.float32, device=device))
 
         block_dim = acl.get_device_capability(0, 1)[0]
         workspaces = rast_ctx.cbs_outputs_for(

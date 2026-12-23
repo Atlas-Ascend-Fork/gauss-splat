@@ -161,13 +161,13 @@ class CubeBasedSplatting(Function):
             tile_gs_num,
             tile_gs_start_pos,
             bg_color,
+            weight_background,
             batch_size,
             camera_num,
             gauss_num,
             num_tile,
             tile_size,
-            int(block_dim),
-            weight_background.item()
+            int(block_dim)
         )
         render_channel_num = color_dim + 1
         # unnorm_render_result = unnorm_render_result.transpose(3, 4)
@@ -183,7 +183,8 @@ class CubeBasedSplatting(Function):
             gs_duplicated_rgbd,
             tile_gs_num,
             tile_gs_start_pos,
-            bg_color
+            bg_color,
+            weight_background
             # sort_offset
         )
 
@@ -192,8 +193,6 @@ class CubeBasedSplatting(Function):
         ctx.lb_sched_bwd = lb_sched_bwd
         
         ctx.render_channel_num = render_channel_num # 4
-        ctx.weight_background = weight_background.item()
-        ctx.weight_background_shape = weight_background.shape
 
         # unnorm_render_result[..., :render_channel_num, :] /= unnorm_render_result[..., render_channel_num:render_channel_num+1, :] # b, c, num_tile, 4, cal_pixel /= b, c, num_tile, 4:5, cal_pixel
         # render_result = unnorm_render_result[..., :render_channel_num, :] # b, c, num_tile, 4, cal_pixel
@@ -229,7 +228,7 @@ class CubeBasedSplatting(Function):
         
         unnorm_render_result, sort_gather_gauss_idx, sort_gather_tilekey_depth, \
         gs_duplicated_features, gs_duplicated_rgbd, \
-        tile_gs_num, tile_gs_start_pos, bg_color = ctx.saved_tensors
+        tile_gs_num, tile_gs_start_pos, bg_color, weight_background = ctx.saved_tensors
 
         block_dim = acl.get_device_capability(0,1)[0]
         # print("block_dim", block_dim)
@@ -259,7 +258,6 @@ class CubeBasedSplatting(Function):
         b_shape = (v_color.shape[0], v_color.shape[1], 1, ctx.gauss_num)
         d_opacity = torch.zeros(b_shape, dtype=torch.float32, device=v_color.device)
         d_vi = torch.zeros(b_shape, dtype=torch.float32, device=v_color.device)
-        weight_background = ctx.weight_background
 
         if v_alpha is not None:
             v_alpha = v_alpha.contiguous()
@@ -267,9 +265,9 @@ class CubeBasedSplatting(Function):
         v_gs, d_opacity, d_vi, d_weight_background = _C.cube_based_splatting_bwd(
             v_color, unnorm_render_result, gs_duplicated_features,
             gs_duplicated_rgbd, tile_gs_num, tile_gs_start_pos, sort_gather_gauss_idx,
-            sort_gather_tilekey_depth, lb_sched, v_weight, bg_color, ctx.opacity, ctx.vi,
+            sort_gather_tilekey_depth, lb_sched, v_weight, bg_color, weight_background, ctx.opacity, ctx.vi,
             v_alpha, tile_size, render_channel_num, int(ctx.use_weight_loss), int(block_dim),
-            ctx.gauss_num, weight_background, ctx.accuracy_backward,
+            ctx.gauss_num, ctx.accuracy_backward,
             d_gs, d_opacity, d_vi, alpha_max_out, ctx.grad_abs,
         )
         # print(d_weight_background)
@@ -288,7 +286,7 @@ class CubeBasedSplatting(Function):
         grads[3] = v_conic2d    # conics
         grads[7] = v_colors     # colors
         grads[8] = v_depths     # depths
-        grads[10] = d_weight_background.reshape(ctx.weight_background_shape) if ctx.needs_input_grad[10] else None # weight_background
+        grads[10] = d_weight_background.reshape(weight_background.shape) if ctx.needs_input_grad[10] else None # weight_background
 
         return tuple(grads)
 

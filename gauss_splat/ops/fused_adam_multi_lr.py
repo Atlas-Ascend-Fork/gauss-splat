@@ -60,12 +60,15 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
     - exp_avg / exp_avg_sq state management
     - bias_correction (always on, matching torch.optim.Adam default)
     - weight_decay (L2 regularization, decoupled=False)
+    - maximize using gradient ascent, configurable per parameter group
     - Compatible with torch.optim.lr_scheduler (LambdaLR etc.)
     """
 
     def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8,
-                 weight_decay=0, **kwargs):
-        defaults = {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay}
+                 weight_decay=0, *, maximize=False, **kwargs):
+        defaults = {
+            "lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay, "maximize": maximize,
+        }
         super().__init__(params, defaults)
 
     def step(self, closure=None):
@@ -120,9 +123,10 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
         groups = []
         for group in self.param_groups:
             for param in group["params"]:
-                if param.grad is None:
+                grad = param.grad
+                if grad is None:
                     continue
-                if param.grad.is_sparse:
+                if grad.is_sparse:
                     raise RuntimeError("NpuFusedAdamMultiLrOptimizer does not support sparse gradients")
                 # 0-element params (e.g. empty embedding tables, shape [0,...]) are
                 # rejected by the kernel tiling; the update is a no-op anyway.
@@ -138,7 +142,7 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
 
                 bg = self._find_or_create_group(groups, group, state["step"])
                 bg["params"].append(param)
-                bg["grads"].append(param.grad)
+                bg["grads"].append(-grad if group.get("maximize", False) else grad)
                 bg["exp_avgs"].append(state["exp_avg"])
                 bg["exp_avg_sqs"].append(state["exp_avg_sq"])
                 bg["lrs"].append(group["lr"])

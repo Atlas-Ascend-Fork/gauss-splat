@@ -13,6 +13,7 @@ import gauss_splat.gsplat_c as _C
 _MAX_TENSORS_PER_CALL = 64
 
 
+@torch.no_grad()
 def fused_adam_multi_lr_step_batch(
     params: list,
     grads: list,
@@ -49,7 +50,19 @@ def fused_adam_multi_lr_step_batch(
         exp_avg_sqs = [exp_avg_sqs[i] for i in keep]
         lrs = [lrs[i] for i in keep]
 
-    _C.fused_adam_multi_lr(params, grads, exp_avgs, exp_avg_sqs, lrs, beta1, beta2, eps, weight_decay, step)
+    # The native kernel uses contiguous storage. Work on contiguous
+    # tensors and copy updates back only for views that needed a buffer.
+    work_params = [param.contiguous() for param in params]
+    work_grads = [grad.contiguous() for grad in grads]
+    work_exp_avgs = [avg.contiguous() for avg in exp_avgs]
+    work_exp_avg_sqs = [avg_sq.contiguous() for avg_sq in exp_avg_sqs]
+    _C.fused_adam_multi_lr(work_params, work_grads, work_exp_avgs, work_exp_avg_sqs,
+                           lrs, beta1, beta2, eps, weight_decay, step)
+    for originals, updates in ((params, work_params), (exp_avgs, work_exp_avgs),
+                               (exp_avg_sqs, work_exp_avg_sqs)):
+        for original, updated in zip(originals, updates):
+            if original is not updated:
+                original.copy_(updated)
 
 
 class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):

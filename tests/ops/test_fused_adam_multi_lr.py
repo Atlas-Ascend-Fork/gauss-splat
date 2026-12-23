@@ -153,3 +153,45 @@ def test_cpp_binding_rejects_empty_tensor_with_clear_error():
             [empty], [empty], [empty], [empty], [1e-3],
             0.9, 0.999, 1e-8, 0.0, 1,
         )
+
+
+@pytest.mark.parametrize("strided_param,strided_grad", ((False, False), (False, True), (True, True)))
+def test_fused_adam_accepts_strided_tensors(strided_param, strided_grad):
+    source = torch.arange(24, dtype=torch.float32).reshape(4, 6) / 10
+    storage = source.npu()
+    view = storage[:, ::2]
+    param = torch.nn.Parameter(view if strided_param else view.contiguous())
+    reference = torch.nn.Parameter(source[:, ::2].contiguous())
+    stride = param.stride()
+    control = torch.nn.Parameter(source[:, 1::2].contiguous().npu())
+    reference_control = torch.nn.Parameter(source[:, 1::2].contiguous())
+    opt = NpuFusedAdamMultiLrOptimizer([param, control], lr=0.1)
+    expected_opt = torch.optim.Adam([reference, reference_control], lr=0.1)
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    for step in range(3):
+        gradient = torch.arange(24, dtype=torch.float32).reshape(4, 6) + step + 1
+        grad_view = gradient.npu()[:, ::2]
+        param.grad = grad_view if strided_grad else grad_view.contiguous()
+        reference.grad = gradient[:, ::2].contiguous()
+        assert param.grad.is_contiguous() != strided_grad
+        reference_control.grad = gradient[:, 1::2].contiguous()
+        control.grad = reference_control.grad.npu()
+        stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(stream):
+            opt.step()
+        torch.npu.current_stream().wait_stream(stream)
+        expected_opt.step()
+
+        torch.testing.assert_close(param.cpu(), reference, atol=2e-6, rtol=1e-5)
+        torch.testing.assert_close(control.cpu(), reference_control, atol=2e-6, rtol=1e-5)
+        actual_state = opt.state[param]
+        expected_state = expected_opt.state[reference]
+        assert actual_state["step"] == step + 1
+        for name in ("exp_avg", "exp_avg_sq"):
+            torch.testing.assert_close(actual_state[name].cpu(), expected_state[name], atol=2e-6, rtol=3e-5)
+        torch.testing.assert_close(param.grad.cpu(), reference.grad)
+        assert param.stride() == stride
+
+    torch.testing.assert_close(storage.cpu()[:, 1::2], source[:, 1::2], atol=0, rtol=0)

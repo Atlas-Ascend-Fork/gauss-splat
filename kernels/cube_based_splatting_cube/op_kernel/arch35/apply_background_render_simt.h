@@ -1,6 +1,6 @@
 #pragma once
 
-__simt_vf__ __launch_bounds__(1024) inline void apply_background_render_simt(__gm__ float* unnorm_render_result, __gm__ float* render_result, __gm__ float* render_weight, __gm__ float* render_alpha, __gm__ int* tile_gs_num, __gm__ float* bg_color, float weight_background, int vec_idx, int vec_num, int batch_size, int camera_num, int num_tile, int cal_pixel, int color_dims){
+__simt_vf__ __launch_bounds__(1024) inline void apply_background_render_simt(__gm__ float* unnorm_render_result, __gm__ float* render_result, __gm__ float* render_weight, __gm__ float* render_alpha, __gm__ int* tile_gs_num, __gm__ float* bg_color, __gm__ float* weight_background_gm, int vec_idx, int vec_num, int batch_size, int camera_num, int num_tile, int cal_pixel, int color_dims){
     int stride = Simt::GetThreadNum<0>() * vec_num;
     int total_pixel = batch_size * camera_num * num_tile * cal_pixel;
     int input_weight_channel = color_dims + 1;
@@ -8,6 +8,7 @@ __simt_vf__ __launch_bounds__(1024) inline void apply_background_render_simt(__g
     int output_channel_stride = color_dims + 1;
     float eps = 0.0001f;
     float denom = 0.0f;
+    float weight_background = weight_background_gm[0];
     for (int flat_idx = Simt::GetThreadIdx<0>() + vec_idx * Simt::GetThreadNum<0>(); flat_idx < total_pixel; flat_idx += stride) {
         int pixel_idx = flat_idx % cal_pixel;
         int tile_linear = flat_idx / cal_pixel;

@@ -14,7 +14,6 @@ BEGIN_TILING_DATA_DEF(CubeBasedSplattingCubeTilingData)
   TILING_DATA_FIELD_DEF(int32_t, lb_sched_dim);
   TILING_DATA_FIELD_DEF(int32_t, vector_core_num);
   TILING_DATA_FIELD_DEF(int32_t, cal_pixel);
-  TILING_DATA_FIELD_DEF(float, weight_background);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(CubeBasedSplattingCube, CubeBasedSplattingCubeTilingData)

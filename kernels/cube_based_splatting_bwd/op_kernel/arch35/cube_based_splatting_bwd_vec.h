@@ -14,7 +14,7 @@
 #include "accumulate_d_weight_background_simt.h"
 #include "zero_d_gs_simt.h"
 
-__aicore__ inline void cube_based_splatting_bwd_vec(GM_ADDR d_color_norm_, GM_ADDR render_color_, GM_ADDR gs_duplicated_features_, GM_ADDR gs_duplicated_rgbd_, GM_ADDR tile_gs_num_, GM_ADDR tile_gs_start_pos_, GM_ADDR sort_gather_gauss_idx_, GM_ADDR lb_sched_, GM_ADDR v_weight_, GM_ADDR bg_color_, GM_ADDR opacity_, GM_ADDR vi_, GM_ADDR v_alpha_, GM_ADDR d_gs_, GM_ADDR d_opacity_, GM_ADDR d_vi_, GM_ADDR alpha_max_out_, GM_ADDR grad_abs_out_, GM_ADDR d_weight_background_, GM_ADDR workspace, int batch_size, int camera_num, int num_tile, int gauss_num, int total_gauss_all_tiles, int tile_size, int render_channel_num, int use_weight_loss, int weight_dim, int lb_sched_dim, int vector_core_num, int cal_pixel, int render_channel_num_plus_one, int accuracy_backward, float weight_background, int use_alpha_grad) {
+__aicore__ inline void cube_based_splatting_bwd_vec(GM_ADDR d_color_norm_, GM_ADDR render_color_, GM_ADDR gs_duplicated_features_, GM_ADDR gs_duplicated_rgbd_, GM_ADDR tile_gs_num_, GM_ADDR tile_gs_start_pos_, GM_ADDR sort_gather_gauss_idx_, GM_ADDR lb_sched_, GM_ADDR v_weight_, GM_ADDR bg_color_, GM_ADDR weight_background_, GM_ADDR opacity_, GM_ADDR vi_, GM_ADDR v_alpha_, GM_ADDR d_gs_, GM_ADDR d_opacity_, GM_ADDR d_vi_, GM_ADDR alpha_max_out_, GM_ADDR grad_abs_out_, GM_ADDR d_weight_background_, GM_ADDR workspace, int batch_size, int camera_num, int num_tile, int gauss_num, int total_gauss_all_tiles, int tile_size, int render_channel_num, int use_weight_loss, int weight_dim, int lb_sched_dim, int vector_core_num, int cal_pixel, int render_channel_num_plus_one, int accuracy_backward, int use_alpha_grad) {
     TPipe pipe;
     TPipe* pipe_ptr = GetTPipePtr();
     int _offset = 0;
@@ -42,6 +42,7 @@ __aicore__ inline void cube_based_splatting_bwd_vec(GM_ADDR d_color_norm_, GM_AD
     GlobalTensor<int> lb_sched; lb_sched.SetGlobalBuffer((__gm__ int*) lb_sched_);
     GlobalTensor<float> v_weight; v_weight.SetGlobalBuffer((__gm__ float*) v_weight_);
     GlobalTensor<float> bg_color; bg_color.SetGlobalBuffer((__gm__ float*) bg_color_);
+    GlobalTensor<float> weight_background_gm; weight_background_gm.SetGlobalBuffer((__gm__ float*) weight_background_);
     GlobalTensor<float> opacity; opacity.SetGlobalBuffer((__gm__ float*) opacity_);
     GlobalTensor<float> vi; vi.SetGlobalBuffer((__gm__ float*) vi_);
     GlobalTensor<float> v_alpha; v_alpha.SetGlobalBuffer((__gm__ float*) v_alpha_);
@@ -95,10 +96,12 @@ __aicore__ inline void cube_based_splatting_bwd_vec(GM_ADDR d_color_norm_, GM_AD
     float r = 0.0f;
     float g = 0.0f;
     float b = 0.0f;
+    float weight_background = 0.1f;
     int d_gs_total_count = (render_channel_num + 6)*batch_size*camera_num*gauss_num;
     r = (float) bg_color.GetValue(0);
     g = (float) bg_color[1].GetValue(0);
     b = (float) bg_color[2].GetValue(0);
+    weight_background = (float) weight_background_gm.GetValue(0);
     Simt::VF_CALL<zero_d_gs_simt>(Simt::Dim3{2048, 1, 1}, (__gm__ float*) (d_gs).GetPhyAddr(), d_gs_total_count, GetBlockIdx(), 2*GetBlockNum());
     ALLVEC_READY(1, PIPE_MTE3);
     Simt::VF_CALL<compute_pixel_feature_simt>(Simt::Dim3{256, 1, 1}, (__ubuf__ bfloat16_t*) (pixel_feature).GetPhyAddr(), tile_size);

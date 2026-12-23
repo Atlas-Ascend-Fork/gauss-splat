@@ -123,7 +123,7 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
             "step": step,
             "params": [], "grads": [],
             "exp_avgs": [], "exp_avg_sqs": [],
-            "lrs": [],
+            "lrs": [], "states": [],
         }
         groups.append(bg)
         return bg
@@ -151,9 +151,8 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
                     )
 
                 state = self._get_state(param)
-                state["step"] += 1
-
-                bg = self._find_or_create_group(groups, group, state["step"])
+                bg = self._find_or_create_group(groups, group, state["step"] + 1)
+                bg["states"].append(state)
                 bg["params"].append(param)
                 bg["grads"].append(-grad if group.get("maximize", False) else grad)
                 bg["exp_avgs"].append(state["exp_avg"])
@@ -175,3 +174,6 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
                 bg["lrs"][start:end], bg["beta1"], bg["beta2"], bg["eps"],
                 bg["weight_decay"], bg["step"],
             )
+            # Only a successful launch consumes a bias-correction step for this chunk.
+            for state in bg["states"][start:end]:
+                state["step"] += 1

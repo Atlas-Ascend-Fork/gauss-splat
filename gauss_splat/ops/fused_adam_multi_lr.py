@@ -97,15 +97,14 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
         return loss
 
     def _get_state(self, param):
-        for k, v in self.state.items():
-            if k is param:
-                return v
-        state = {
-            "exp_avg": torch.zeros_like(param, memory_format=torch.preserve_format),
-            "exp_avg_sq": torch.zeros_like(param, memory_format=torch.preserve_format),
-            "step": 0,
-        }
-        self.state[param] = state
+        state = self.state[param]
+        # Densification can transfer an empty entry before the first gradient arrives.
+        if not state:
+            state.update({
+                "exp_avg": torch.zeros_like(param, memory_format=torch.preserve_format),
+                "exp_avg_sq": torch.zeros_like(param, memory_format=torch.preserve_format),
+                "step": 0,
+            })
         return state
 
     def _find_or_create_group(self, groups, group, step):

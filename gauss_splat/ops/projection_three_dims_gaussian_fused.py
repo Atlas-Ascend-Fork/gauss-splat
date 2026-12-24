@@ -128,7 +128,7 @@ class ProjectionThreeDimsGaussianFused(Function):
         outputs = rast_ctx.outputs_for_proj_backward()
         if rast_ctx.features.proj_backward_culling:
             colors_culling = colors_culling[..., :3, :].contiguous()
-            rast_ctx.compact_count = int(cnt[0, 0].item())  # synchronize point to get count after filter.
+            rast_ctx.compact_count = int(cnt.max().item())  # synchronize point to get count after filter.
             ctx.save_for_backward(means_culling, conics_culling, viewmats, quats_culling, scales_culling, ks, 
                 filter_float, compensations_culling if calc_compensations else None, opacities_culling,
                 vi_culling, sigma, depths_culling, cnt, dense_indices, *outputs)

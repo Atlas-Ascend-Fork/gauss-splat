@@ -9,7 +9,6 @@
 
 import math
 import gc
-import os
 
 import numpy as np
 import torch
@@ -624,7 +623,12 @@ class TestRasterizerSignalRemap(TestCase):
 
 
 class TestRasterizerPoseRefine(TestCase):
-    """Config-driven camera-gradient buffers (camera_grad_enable) on arch35."""
+    """Config-driven projection camera-gradient buffers (camera_grad_enable) on arch35.
+
+    camera_grad_enable only gates the projection-backward v_viewmats/v_ks outputs;
+    the sh_preprocess direction path always returns a camtoworlds translation gradient
+    when the input requires grad, independent of this flag.
+    """
 
     N = 64
 
@@ -639,7 +643,8 @@ class TestRasterizerPoseRefine(TestCase):
         quats = torch.tensor([[1.0], [0.0], [0.0], [0.0]], device="npu").repeat(1, self.N)
         scales = torch.log(torch.full((3, self.N), 0.1, device="npu"))
         opacities = torch.logit(torch.full((self.N,), 0.8, device="npu"))
-        sh = torch.zeros(1, 3, self.N, device="npu")
+        sh = torch.zeros(4, 3, self.N, device="npu")
+        sh[1] = 0.5                           # degree-1 SH so rays_d contributes grad
         return {
             "means": means.contiguous().detach().requires_grad_(True),
             "quats": quats.contiguous(),
@@ -652,28 +657,19 @@ class TestRasterizerPoseRefine(TestCase):
             "camera_grad_enable": pose,
         }
 
-    def _run(self, pose, require_camera_grad, diff_inv):
+    def _run(self, pose, require_camera_grad):
         splats = self._gen_visible(pose)
         camtoworlds, ks, mode = self._gen_camera()
         camtoworlds = camtoworlds.detach().requires_grad_(require_camera_grad)
         ks = ks.detach().requires_grad_(require_camera_grad)
-        old = os.environ.get("GS_INV4X4_PYTHON")
-        if diff_inv:
-            os.environ["GS_INV4X4_PYTHON"] = "1"
-        try:
-            rasterizer = Rasterizer()
-            colors, _, meta = rasterizer.rasterization(
-                cam=(camtoworlds, ks, mode), size=(64, 64), tile_size=32,
-                active_sh_degree=0, splats=splats)
-            self.assertGreater(meta["gaussian_ids"].numel(), 0)
-            vm = rasterizer.rast_ctx.proj_backward_outputs["v_viewmats"]
-            ksb = rasterizer.rast_ctx.proj_backward_outputs["v_ks"]
-            colors.sum().backward()
-        finally:
-            if old is None:
-                os.environ.pop("GS_INV4X4_PYTHON", None)
-            else:
-                os.environ["GS_INV4X4_PYTHON"] = old
+        rasterizer = Rasterizer()
+        colors, _, meta = rasterizer.rasterization(
+            cam=(camtoworlds, ks, mode), size=(64, 64), tile_size=32,
+            active_sh_degree=1, splats=splats)
+        self.assertGreater(meta["gaussian_ids"].numel(), 0)
+        vm = rasterizer.rast_ctx.proj_backward_outputs["v_viewmats"]
+        ksb = rasterizer.rast_ctx.proj_backward_outputs["v_ks"]
+        colors.sum().backward()
         return camtoworlds, ks, vm, ksb
 
     @staticmethod
@@ -683,7 +679,7 @@ class TestRasterizerPoseRefine(TestCase):
         return camtoworlds, ks, "RGB"
 
     def test_config_camera_grad_enable_allocates_and_computes_camera_grad(self):
-        cam, ks, vm, ksb = self._run(pose=True, require_camera_grad=True, diff_inv=True)
+        cam, ks, vm, ksb = self._run(pose=True, require_camera_grad=True)
         self.assertIsNotNone(vm)
         self.assertIsNotNone(ksb)
         self.assertEqual(tuple(vm.shape), (1, 1, 16))
@@ -694,20 +690,115 @@ class TestRasterizerPoseRefine(TestCase):
         self.assertIsNotNone(ks.grad)
 
     def test_camera_grad_enable_off_skips_camera_buffers(self):
-        cam, ks, vm, ksb = self._run(pose=False, require_camera_grad=False, diff_inv=False)
+        cam, ks, vm, ksb = self._run(pose=False, require_camera_grad=False)
         self.assertIsNone(vm)
         self.assertIsNone(ksb)
         self.assertIsNone(cam.grad)
         self.assertIsNone(ks.grad)
 
-    def test_camera_grad_enable_off_ignores_requires_grad(self):
-        # Pure config gate: without camera_grad_enable the camera-grad buffers are NOT
-        # allocated even if viewmats/ks require grad; ks (only consumed by the
-        # projection) gets no gradient. This documents the explicit opt-in contract.
-        cam, ks, vm, ksb = self._run(pose=False, require_camera_grad=True, diff_inv=True)
+    def test_camera_grad_enable_off_gates_projection_buffers_only(self):
+        # camera_grad_enable only gates the projection-backward camera-gradient buffers:
+        # without it v_viewmats/v_ks are NOT allocated and ks (only consumed by the
+        # projection) gets no gradient, even if requires_grad is set. The sh_preprocess
+        # path is independent and still returns the camtoworlds translation gradient.
+        cam, ks, vm, ksb = self._run(pose=False, require_camera_grad=True)
         self.assertIsNone(vm)
         self.assertIsNone(ksb)
         self.assertIsNone(ks.grad)
+        self.assertIsNotNone(cam.grad)
+        self.assertGreater(float(cam.grad[0, :3, 3].abs().sum()), 0.0)
+        self.assertEqual(float(cam.grad[0, :3, :3].abs().sum()), 0.0)
+
+    def _gen_numeric_splats(self, pose):
+        # Single large Gaussian covering the whole 32x32 image: every pixel is well
+        # above the render alpha threshold, so finite differences stay smooth.
+        torch.manual_seed(7)
+        means = torch.tensor([[0.2], [-0.1], [3.0]], device="npu")
+        quats = torch.tensor([[1.0], [0.0], [0.0], [0.0]], device="npu")
+        scales = torch.log(torch.full((3, 1), 1.5, device="npu"))
+        opacities = torch.logit(torch.full((1,), 0.5, device="npu"))
+        sh = torch.zeros(4, 3, 1, device="npu")
+        sh[1] = 0.05
+        return {
+            "means": means.contiguous().detach().requires_grad_(True),
+            "quats": quats.contiguous(),
+            "scales": scales,
+            "opacities": opacities,
+            "sh": sh,
+            "is_channel_first": True,
+            "alpha_max_enable": False,
+            "grad_abs_enable": False,
+            "camera_grad_enable": pose,
+        }
+
+    @staticmethod
+    def _gen_numeric_camera():
+        camtoworlds = torch.eye(4, dtype=torch.float32, device="npu").unsqueeze(0)
+        ks = torch.tensor([[[20.0, 0.0, 16.0],
+                            [0.0, 20.0, 16.0],
+                            [0.0, 0.0, 1.0]]], dtype=torch.float32, device="npu")
+        return camtoworlds, ks
+
+    def _numeric_loss(self, cam, ks, weights, pose):
+        splats = self._gen_numeric_splats(pose)
+        rasterizer = Rasterizer()
+        colors, _, _ = rasterizer.rasterization(
+            cam=(cam, ks, "RGB"), size=(32, 32), tile_size=32,
+            active_sh_degree=1, splats=splats)
+        return (colors * weights).sum()
+
+    @torch.no_grad()
+    def _numeric_loss_from_numpy(self, cam_np, ks_np, weights, pose):
+        cam = torch.tensor(cam_np, dtype=torch.float32, device="npu").unsqueeze(0)
+        ks = torch.tensor(ks_np, dtype=torch.float32, device="npu").unsqueeze(0)
+        return float(self._numeric_loss(cam, ks, weights, pose).item())
+
+    def test_camera_grad_matches_finite_difference(self):
+        # Default differentiable path: cam.grad (projection + SH paths) and ks.grad
+        # must match central finite differences, not just be non-None/non-zero.
+        weights = torch.linspace(0.5, 1.5, 32 * 32 * 3, device="npu").reshape(32, 32, 3)
+        cam, ks = self._gen_numeric_camera()
+        cam.requires_grad_(True)
+        ks.requires_grad_(True)
+        loss = self._numeric_loss(cam, ks, weights, pose=True)
+        loss.backward()
+        self.assertIsNotNone(cam.grad)
+        self.assertIsNotNone(ks.grad)
+
+        cam_np = cam.detach().cpu().numpy()[0]
+        ks_np = ks.detach().cpu().numpy()[0]
+        eps = 5e-3
+        cam_fd = np.zeros((4, 4), dtype=np.float32)
+        for i in range(4):
+            for j in range(4):
+                plus = cam_np.copy()
+                minus = cam_np.copy()
+                plus[i, j] += eps
+                minus[i, j] -= eps
+                lp = self._numeric_loss_from_numpy(plus, ks_np, weights, pose=True)
+                lm = self._numeric_loss_from_numpy(minus, ks_np, weights, pose=True)
+                cam_fd[i, j] = (lp - lm) / (2 * eps)
+        torch.testing.assert_close(
+            cam.grad.cpu()[0], torch.from_numpy(cam_fd),
+            atol=2e-2, rtol=1e-2, msg=lambda m: f"camtoworlds grad: {m}")
+
+        # Only fx/fy/cx/cy are published by the A5 projection backward kernel.
+        keep = ((0, 0), (0, 2), (1, 1), (1, 2))
+        ks_fd = np.zeros((3, 3), dtype=np.float32)
+        for i, j in keep:
+            plus = ks_np.copy()
+            minus = ks_np.copy()
+            plus[i, j] += eps
+            minus[i, j] -= eps
+            lp = self._numeric_loss_from_numpy(cam_np, plus, weights, pose=True)
+            lm = self._numeric_loss_from_numpy(cam_np, minus, weights, pose=True)
+            ks_fd[i, j] = (lp - lm) / (2 * eps)
+        ks_grad = ks.grad.cpu().numpy()[0]
+        mask = np.zeros((3, 3), dtype=bool)
+        for i, j in keep:
+            mask[i, j] = True
+        self.assertTrue(np.all(ks_grad[~mask] == 0.0))
+        np.testing.assert_allclose(ks_grad[mask], ks_fd[mask], rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

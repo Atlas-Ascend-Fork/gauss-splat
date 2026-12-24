@@ -570,8 +570,8 @@ class Rasterizer:
             render_alphas = None
 
         gaussian_ids = None
-        if C == 1 and rast_ctx.features.use_arch35:
-            compact_count = int(cnt[0, 0].item())
+        if rast_ctx.compact_count > 0:
+            compact_count = rast_ctx.compact_count
             gaussian_ids = rast_ctx.filter_outputs["dense_indices"][0, 0, :compact_count].long()
 
         meta = {
@@ -771,7 +771,7 @@ class Rasterizer:
         render_colors = render[..., :3]
         render_depths = render[..., 3:4]
 
-        compact_count = int(cnt[0, 0].item())
+        compact_count = rast_ctx.compact_count
         gaussian_ids = rast_ctx.filter_outputs["dense_indices"][0, 0, :compact_count].long()
 
         meta = {

@@ -33,6 +33,7 @@ class RastCtx:
         self.alpha_max = None
         self.grad_abs = None
         self.last_N = 0
+        self.compact_count = 0
         
         # projection forward outputs
         self.proj_forward_outputs = dict(

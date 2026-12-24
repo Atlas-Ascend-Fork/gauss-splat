@@ -128,6 +128,7 @@ class ProjectionThreeDimsGaussianFused(Function):
         outputs = rast_ctx.outputs_for_proj_backward()
         if rast_ctx.features.proj_backward_culling:
             colors_culling = colors_culling[..., :3, :].contiguous()
+            rast_ctx.compact_count = int(cnt[0, 0].item())  # synchronize point to get count after filter.
             ctx.save_for_backward(means_culling, conics_culling, viewmats, quats_culling, scales_culling, ks, 
                 filter_float, compensations_culling if calc_compensations else None, opacities_culling,
                 vi_culling, sigma, depths_culling, cnt, dense_indices, *outputs)
@@ -139,6 +140,7 @@ class ProjectionThreeDimsGaussianFused(Function):
         ctx.alpha_max = alpha_max
         ctx.grad_abs = grad_abs
         ctx.features = rast_ctx.features
+        ctx.compact_count = rast_ctx.compact_count
         filter_ret = filter_float if rast_ctx.features.proj_backward_culling else proj_filter
         # `means2d_culling` is a long-lived buffer cached in `rast_ctx` and rewritten in
         # place on every call. Returning that same tensor object from this
@@ -172,7 +174,7 @@ class ProjectionThreeDimsGaussianFused(Function):
         
         B, C, N = means.shape[0], viewmats.shape[1], means.shape[-1]
         BC = B * C
-        max_compact_count = 0
+        max_compact_count = ctx.compact_count
         cnt_flat = None
 
         ### cbs and depth correct features.
@@ -213,11 +215,8 @@ class ProjectionThreeDimsGaussianFused(Function):
 
             # Get max compact count from cnt
             cnt_flat = cnt.view(-1).int()
-            # max_compact_count 在内核中仅作为
-            # dense_indices 的行 stride(每行实际读取列数由 cnt 逐行决定, 见
-            # fully_fused_projection_bwd_vec.h: valid_cols = Min(..., compact_count - row0)),
-            # 直接以 N 为 stride 使用原 buffer, 免去 cnt.max().item() 的设备同步
-            max_compact_count = N
+            if max_compact_count <= 0:
+                max_compact_count = N
             dense_indices = dense_indices.reshape(BC, N)
 
         ### alpha max out and grad abs features (independent switches; remap to original dense ids)

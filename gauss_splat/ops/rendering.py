@@ -633,7 +633,7 @@ class Rasterizer:
         valid_cam = (viewmats, ks, camera_model, render_mode)
         _validate_inputs(valid_gs, valid_cam, sh_degree, num_gs, C)
 
-        camtoworlds = _inv4x4(viewmats)
+        camtoworlds = torch.inverse(viewmats)
         rays_d = sh_preprocess(camtoworlds, means)   # [B, 3, N] unit dirs
         k = (sh_degree + 1) ** 2
         colors = spherical_harmonics(
@@ -648,7 +648,11 @@ class Rasterizer:
         rast_ctx.features.if_depth_correct = config.if_depth_correct
         # alpha_max / grad_abs are produced by the projection backward and consumed
         # by cube_based_splatting, so they are always enabled on this backend.
-        output_config = OutputConfig(alpha_max_enable=True, grad_abs_enable=True)
+        output_config = OutputConfig(
+            alpha_max_enable=config.alpha_max_enable,
+            grad_abs_enable=config.grad_abs_enable,
+            camera_grad_enable=config.camera_grad_enable,
+        )
         rast_ctx.prealloc_if_need(B, C, num_gs, means.device, output_config)
 
         vi = torch.ones(B, C, num_gs, dtype=torch.float32, device=means.device)

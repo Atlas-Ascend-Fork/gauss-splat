@@ -9,7 +9,6 @@
 
 import torch
 from torch.autograd import Function
-import torch.nn.functional as F
 from gauss_splat.gsplat_c import (
     spherical_harmonics_forward,
     spherical_harmonics_bwd,

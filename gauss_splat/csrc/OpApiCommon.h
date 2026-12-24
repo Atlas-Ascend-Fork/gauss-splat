@@ -424,6 +424,16 @@ inline void Release(aclBoolArray* p)
     aclDestroyBoolArray(p);
 }
 
+inline void Release(aclFloatArray* p)
+{
+    static const auto aclDestroyFloatArray = GET_OP_API_FUNC(aclDestroyFloatArray);
+    if (aclDestroyFloatArray == nullptr) {
+        return;
+    }
+
+    aclDestroyFloatArray(p);
+}
+
 inline void Release(aclTensorList* p)
 {
     static const auto aclDestroyTensorList = GET_OP_API_FUNC(aclDestroyTensorList);
@@ -508,6 +518,40 @@ typedef int (*InitHugeMemThreadLocal)(void*, bool);
 typedef void (*UnInitHugeMemThreadLocal)(void*, bool);
 typedef void (*ReleaseHugeMem)(void*, bool);
 
+/**
+ * RAII guard that releases converted ACL parameters and thread-local huge-memory
+ * resources on every exit path of EXEC_NPU_CMD / EXEC_NPU_CMD_SYNC, including
+ * TORCH_CHECK exceptions. It must be constructed after ConvertTypes() so the
+ * referenced tuple stays alive until the guard is destroyed.
+ */
+template<typename Tuple>
+class OpApiConvertedParamsGuard {
+public:
+    OpApiConvertedParamsGuard(Tuple& params, ReleaseHugeMem releaseMemFunc, UnInitHugeMemThreadLocal unInitMemFunc)
+        : params_(params), releaseMemFunc_(releaseMemFunc), unInitMemFunc_(unInitMemFunc)
+    {
+    }
+
+    ~OpApiConvertedParamsGuard()
+    {
+        ReleaseConvertTypes(params_);
+        if (releaseMemFunc_ != nullptr) {
+            releaseMemFunc_(nullptr, false);
+        }
+        if (unInitMemFunc_ != nullptr) {
+            unInitMemFunc_(nullptr, false);
+        }
+    }
+
+    OpApiConvertedParamsGuard(const OpApiConvertedParamsGuard&) = delete;
+    OpApiConvertedParamsGuard& operator=(const OpApiConvertedParamsGuard&) = delete;
+
+private:
+    Tuple& params_;
+    ReleaseHugeMem releaseMemFunc_;
+    UnInitHugeMemThreadLocal unInitMemFunc_;
+};
+
 #define DO_COMPATIBILITY(aclnn_api, originCallExpression)                                                            \
     do {                                                                                                             \
         static const auto getWorkspaceSizeFuncAddr = GetOpApiFuncAddr(#aclnn_api "GetWorkspaceSize");                \
@@ -579,6 +623,8 @@ typedef void (*ReleaseHugeMem)(void*, bool);
             initMemFunc(nullptr, false);                                                                             \
         }                                                                                                            \
         auto converted_params = ConvertTypes(__VA_ARGS__, workspace_size_addr, executor_addr);                       \
+        OpApiConvertedParamsGuard<decltype(converted_params)> converted_params_guard(                               \
+            converted_params, reinterpret_cast<ReleaseHugeMem>(releaseMemAddr), unInitMemFunc);                    \
         static auto getWorkspaceSizeFunc = ConvertToOpApiFunc(converted_params, getWorkspaceSizeFuncAddr);           \
         auto workspace_status = call(getWorkspaceSizeFunc, converted_params);                                        \
         TORCH_CHECK(workspace_status == 0, "call " #aclnn_api " failed, detail:", aclGetRecentErrMsg());             \
@@ -589,25 +635,17 @@ typedef void (*ReleaseHugeMem)(void*, bool);
             workspace_tensor = at::empty({workspace_size}, options.dtype(at::kByte));                                \
             workspace_addr = const_cast<void*>(workspace_tensor.storage().data());                                   \
         }                                                                                                            \
-        auto acl_call = [converted_params, workspace_addr, workspace_size, acl_stream, executor]() -> int {          \
+        auto acl_call = [workspace_addr, workspace_size, acl_stream, executor]() -> int {                            \
             typedef int (*OpApiFunc)(void*, uint64_t, aclOpExecutor*, const aclrtStream);                            \
             OpApiFunc opApiFunc = reinterpret_cast<OpApiFunc>(opApiFuncAddr);                                        \
             auto api_ret = opApiFunc(workspace_addr, workspace_size, executor, acl_stream);                          \
             TORCH_CHECK(api_ret == 0, "call " #aclnn_api " failed, detail:", aclGetRecentErrMsg());                  \
-            ReleaseConvertTypes(converted_params);                                                                   \
-            ReleaseHugeMem releaseMemFunc = reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);                        \
-            if (releaseMemFunc) {                                                                                    \
-                releaseMemFunc(nullptr, false);                                                                      \
-            }                                                                                                        \
             return api_ret;                                                                                          \
         };                                                                                                           \
         at_npu::native::OpCommand cmd;                                                                               \
         cmd.Name(#aclnn_api);                                                                                        \
         cmd.SetCustomHandler(acl_call);                                                                              \
         cmd.Run();                                                                                                   \
-        if (unInitMemFunc) {                                                                                         \
-            unInitMemFunc(nullptr, false);                                                                           \
-        }                                                                                                            \
     } while (false)
 
 #define EXEC_NPU_CMD_SYNC(aclnn_api, ...)                                                                            \
@@ -639,6 +677,8 @@ typedef void (*ReleaseHugeMem)(void*, bool);
             initMemFunc(nullptr, false);                                                                             \
         }                                                                                                            \
         auto converted_params = ConvertTypes(__VA_ARGS__, workspace_size_addr, executor_addr);                       \
+        OpApiConvertedParamsGuard<decltype(converted_params)> converted_params_guard(                               \
+            converted_params, reinterpret_cast<ReleaseHugeMem>(releaseMemAddr), unInitMemFunc);                    \
         static auto getWorkspaceSizeFunc = ConvertToOpApiFunc(converted_params, getWorkspaceSizeFuncAddr);           \
         auto workspace_status = call(getWorkspaceSizeFunc, converted_params);                                        \
         TORCH_CHECK(workspace_status == 0, "call " #aclnn_api " failed, detail:", aclGetRecentErrMsg());             \
@@ -649,16 +689,11 @@ typedef void (*ReleaseHugeMem)(void*, bool);
             workspace_tensor = at::empty({workspace_size}, options.dtype(at::kByte));                                \
             workspace_addr = const_cast<void*>(workspace_tensor.storage().data());                                   \
         }                                                                                                            \
-        auto acl_call = [converted_params, workspace_addr, workspace_size, acl_stream, executor]() -> int {          \
+        auto acl_call = [workspace_addr, workspace_size, acl_stream, executor]() -> int {                            \
             typedef int (*OpApiFunc)(void*, uint64_t, aclOpExecutor*, const aclrtStream);                            \
             OpApiFunc opApiFunc = reinterpret_cast<OpApiFunc>(opApiFuncAddr);                                        \
             auto api_ret = opApiFunc(workspace_addr, workspace_size, executor, acl_stream);                          \
             TORCH_CHECK(api_ret == 0, "call " #aclnn_api " failed, detail:", aclGetRecentErrMsg());                  \
-            ReleaseConvertTypes(converted_params);                                                                   \
-            ReleaseHugeMem releaseMemFunc = reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);                        \
-            if (releaseMemFunc) {                                                                                    \
-                releaseMemFunc(nullptr, false);                                                                      \
-            }                                                                                                        \
             return api_ret;                                                                                          \
         };                                                                                                           \
         at_npu::native::OpCommand cmd;                                                                               \
@@ -666,8 +701,5 @@ typedef void (*ReleaseHugeMem)(void*, bool);
         cmd.SetCustomHandler(acl_call);                                                                              \
         cmd.Run();                                                                                                   \
         cmd.Sync();                                                                                                  \
-        if (unInitMemFunc) {                                                                                         \
-            unInitMemFunc(nullptr, false);                                                                           \
-        }                                                                                                            \
     } while (false)
 #endif // CSRC_OP_API_COMMON_H_

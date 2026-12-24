@@ -8,7 +8,6 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 
 import math
-import os
 from typing import Dict, Optional, Tuple, NamedTuple
 
 import torch
@@ -71,7 +70,7 @@ class ConfigData(NamedTuple):
     alpha_max_enable: bool = False       # 是否计算Per-Gaussian 最大α_T
     grad_abs_enable: bool = False        # 是否计算绝对值梯度
     bbox_mult: float = 1.0               # FastGS紧凑盒乘数：内核级tile覆盖盒收缩（1.0=原行为），误用仅优雅降质
-    camera_grad_enable: bool = False     # 是否计算相机位姿（内外参）梯度
+    camera_grad_enable: bool = False     # 仅控制投影反向相机位姿梯度缓冲（v_viewmats/v_ks）
     # Backend switch: "3dgs" (A2/A3/A5) or "cbs" (cube-based splatting, A5 only).
     # `Rasterizer.rasterize` dispatches to the matching internal pipeline.
     render_backend: str = "3dgs"
@@ -95,15 +94,6 @@ class ConfigExtra(NamedTuple):
 def assert_check(condition, message):
     if not condition:
         raise ValueError(message)
-
-
-def _inv4x4(mat):
-    if mat.shape[-2:] == (4, 4) and os.environ.get("GS_INV4X4_PYTHON", "0") != "1":
-        import numpy as np
-        mat_cpu = mat.detach().cpu().numpy()
-        inv = torch.from_numpy(np.linalg.inv(mat_cpu.copy()))
-        return inv.to(mat.device, mat.dtype)
-    return torch.linalg.inv(mat)
 
 
 def _validate_inputs(
@@ -329,7 +319,7 @@ class Rasterizer:
 
         ### wrapper camera-relatived data
         camtoworlds, ks, render_mode = cam
-        w2c = _inv4x4(camtoworlds)
+        w2c = torch.inverse(camtoworlds)
         camera = CameraData(
             width=size[0],
             height=size[1],
@@ -422,7 +412,7 @@ class Rasterizer:
             return (torch.cat(rendered, dim=0), torch.cat(depths_per_view, dim=0),
                 alphas, meta)
 
-        camtoworlds = _inv4x4(viewmats)
+        camtoworlds = torch.inverse(viewmats)
         rays_d = sh_preprocess(camtoworlds, means)   # [B, 3, N] unit dirs
         k = (sh_degree + 1) ** 2
         colors = spherical_harmonics(

@@ -1,5 +1,7 @@
 # gauss-splat
 
+简体中文 | [English](./README_en.md)
+
 ## 🔥Latest News
 
 - [2026/10] 新增Ascend 950PR/Ascend 950DT产品支持，新增SIMT渲染、FusedSSIM等算子。

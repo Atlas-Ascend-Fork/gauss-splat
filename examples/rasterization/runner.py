@@ -434,7 +434,7 @@ class Runner:
             camera = CameraData(
                 width=width,
                 height=height,
-                w2c=torch.linalg.inv(camtoworlds),
+                w2c=torch.inverse(camtoworlds),
                 ks=Ks
             )
             config = self._config_data(sh_degree_to_use, render_mode, bg_color)
@@ -680,7 +680,7 @@ class Runner:
             camera = CameraData(
                 width=width,
                 height=height,
-                w2c=torch.linalg.inv(camtoworlds),
+                w2c=torch.inverse(camtoworlds),
                 ks=Ks
             )
             config = self._config_data(cfg.sh_degree, render_mode, bg_color)
@@ -795,7 +795,7 @@ class Runner:
             camera = CameraData(
                 width=width,
                 height=height,
-                w2c=torch.linalg.inv(camtoworlds),
+                w2c=torch.inverse(camtoworlds),
                 ks=Ks
             )
             config = self._config_data(cfg.sh_degree, render_mode)
@@ -833,7 +833,7 @@ class Runner:
             camera = CameraData(
                 width=width,
                 height=height,
-                w2c=torch.linalg.inv(camtoworlds),
+                w2c=torch.inverse(camtoworlds),
                 ks=Ks
             )
             config = self._config_data(cfg.sh_degree, render_mode)

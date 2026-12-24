@@ -167,7 +167,7 @@ class FastGSRunner(Runner):
             camera = CameraData(
                 width=width,
                 height=height,
-                w2c=torch.linalg.inv(camtoworlds),
+                w2c=torch.inverse(camtoworlds),
                 ks=Ks
             )
             config = ConfigData(

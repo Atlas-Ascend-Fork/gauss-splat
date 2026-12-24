@@ -13,6 +13,7 @@ import gauss_splat.gsplat_c as _C
 _MAX_TENSORS_PER_CALL = 64
 
 
+@torch.no_grad()
 def fused_adam_multi_lr_step_batch(
     params: list,
     grads: list,
@@ -49,7 +50,19 @@ def fused_adam_multi_lr_step_batch(
         exp_avg_sqs = [exp_avg_sqs[i] for i in keep]
         lrs = [lrs[i] for i in keep]
 
-    _C.fused_adam_multi_lr(params, grads, exp_avgs, exp_avg_sqs, lrs, beta1, beta2, eps, weight_decay, step)
+    # The native kernel uses contiguous storage. Work on contiguous
+    # tensors and copy updates back only for views that needed a buffer.
+    work_params = [param.contiguous() for param in params]
+    work_grads = [grad.contiguous() for grad in grads]
+    work_exp_avgs = [avg.contiguous() for avg in exp_avgs]
+    work_exp_avg_sqs = [avg_sq.contiguous() for avg_sq in exp_avg_sqs]
+    _C.fused_adam_multi_lr(work_params, work_grads, work_exp_avgs, work_exp_avg_sqs,
+                           lrs, beta1, beta2, eps, weight_decay, step)
+    for originals, updates in ((params, work_params), (exp_avgs, work_exp_avgs),
+                               (exp_avg_sqs, work_exp_avg_sqs)):
+        for original, updated in zip(originals, updates):
+            if original is not updated:
+                original.copy_(updated)
 
 
 class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
@@ -60,12 +73,15 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
     - exp_avg / exp_avg_sq state management
     - bias_correction (always on, matching torch.optim.Adam default)
     - weight_decay (L2 regularization, decoupled=False)
+    - maximize using gradient ascent, configurable per parameter group
     - Compatible with torch.optim.lr_scheduler (LambdaLR etc.)
     """
 
     def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8,
-                 weight_decay=0, **kwargs):
-        defaults = {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay}
+                 weight_decay=0, *, maximize=False, **kwargs):
+        defaults = {
+            "lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay, "maximize": maximize,
+        }
         super().__init__(params, defaults)
 
     def step(self, closure=None):
@@ -81,15 +97,14 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
         return loss
 
     def _get_state(self, param):
-        for k, v in self.state.items():
-            if k is param:
-                return v
-        state = {
-            "exp_avg": torch.zeros_like(param, memory_format=torch.preserve_format),
-            "exp_avg_sq": torch.zeros_like(param, memory_format=torch.preserve_format),
-            "step": 0,
-        }
-        self.state[param] = state
+        state = self.state[param]
+        # Densification can transfer an empty entry before the first gradient arrives.
+        if not state:
+            state.update({
+                "exp_avg": torch.zeros_like(param, memory_format=torch.preserve_format),
+                "exp_avg_sq": torch.zeros_like(param, memory_format=torch.preserve_format),
+                "step": 0,
+            })
         return state
 
     def _find_or_create_group(self, groups, group, step):
@@ -107,7 +122,7 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
             "step": step,
             "params": [], "grads": [],
             "exp_avgs": [], "exp_avg_sqs": [],
-            "lrs": [],
+            "lrs": [], "states": [],
         }
         groups.append(bg)
         return bg
@@ -120,9 +135,10 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
         groups = []
         for group in self.param_groups:
             for param in group["params"]:
-                if param.grad is None:
+                grad = param.grad
+                if grad is None:
                     continue
-                if param.grad.is_sparse:
+                if grad.is_sparse:
                     raise RuntimeError("NpuFusedAdamMultiLrOptimizer does not support sparse gradients")
                 # 0-element params (e.g. empty embedding tables, shape [0,...]) are
                 # rejected by the kernel tiling; the update is a no-op anyway.
@@ -134,11 +150,10 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
                     )
 
                 state = self._get_state(param)
-                state["step"] += 1
-
-                bg = self._find_or_create_group(groups, group, state["step"])
+                bg = self._find_or_create_group(groups, group, state["step"] + 1)
+                bg["states"].append(state)
                 bg["params"].append(param)
-                bg["grads"].append(param.grad)
+                bg["grads"].append(-grad if group.get("maximize", False) else grad)
                 bg["exp_avgs"].append(state["exp_avg"])
                 bg["exp_avg_sqs"].append(state["exp_avg_sq"])
                 bg["lrs"].append(group["lr"])
@@ -158,3 +173,6 @@ class NpuFusedAdamMultiLrOptimizer(torch.optim.Optimizer):
                 bg["lrs"][start:end], bg["beta1"], bg["beta2"], bg["eps"],
                 bg["weight_decay"], bg["step"],
             )
+            # Only a successful launch consumes a bias-correction step for this chunk.
+            for state in bg["states"][start:end]:
+                state["step"] += 1

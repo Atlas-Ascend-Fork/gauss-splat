@@ -14,6 +14,7 @@
  */
 
 #include "gaussian_sort_common.h"
+#include "gaussian_sort_pipeline.h"
 #include "kernel_operator.h"
 using namespace GaussianSortCommon;
 using namespace AscendC;
@@ -416,15 +417,26 @@ private:
     uint64_t sortedOffset_;
 };
 
+// 与 Host 的 SetTilingKey 保持一致。
+#define GAUSSIAN_SORT_UB_KEY 1
+#define GAUSSIAN_SORT_GENERAL_KEY 2
+
 extern "C" __global__ __aicore__ void gaussian_sort(GM_ADDR lb_sched, GM_ADDR gaussian_cnt, GM_ADDR depths,
                                                     GM_ADDR gs_ids, GM_ADDR sorted_offset, GM_ADDR sorted_gs_ids,
                                                     GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     GET_TILING_DATA(tiling_data, tiling);
-    GM_ADDR userWorkspace = GetUserWorkspace(workspace);
-
-    GaussianSort op;
-    op.Init(lb_sched, gaussian_cnt, depths, gs_ids, sorted_offset, sorted_gs_ids, userWorkspace, tiling_data);
-    op.LoopProcess();
+    // Host 已按整次调用的最大 tile 选择路径，通用路径保留原有逐 tile 的 UB/GM 判断。
+    if (TILING_KEY_IS(GAUSSIAN_SORT_UB_KEY)) {
+        GaussianSortKernel::GaussianSortPipeline pipeline;
+        const uint32_t blockIndex = GetBlockIdx();
+        pipeline.Init(lb_sched, gaussian_cnt, depths, gs_ids, sorted_offset, sorted_gs_ids, tiling_data);
+        pipeline.LoopProcess(tiling_data, blockIndex);
+    } else if (TILING_KEY_IS(GAUSSIAN_SORT_GENERAL_KEY)) {
+        GM_ADDR userWorkspace = GetUserWorkspace(workspace);
+        GaussianSort op;
+        op.Init(lb_sched, gaussian_cnt, depths, gs_ids, sorted_offset, sorted_gs_ids, userWorkspace, tiling_data);
+        op.LoopProcess();
+    }
 }

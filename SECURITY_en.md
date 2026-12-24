@@ -57,4 +57,4 @@ The public network addresses included in the project code are declared as follow
 | Business data file directory                   | 750 (rwxr-x---)    |
 | Key component, private key, certificate, ciphertext file directory | 700 (rwx------)    |
 | Key component, private key, certificate, encrypted ciphertext     | 600 (rw-------)    |
-| Encryption and decryption interface, encryption and decryption script             | 500 (r-x------)    |"
+| Encryption and decryption interface, encryption and decryption script             | 500 (r-x------)    |

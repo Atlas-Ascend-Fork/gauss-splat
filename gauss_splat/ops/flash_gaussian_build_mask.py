@@ -7,16 +7,10 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-from typing_extensions import Literal
-
 import torch
 import torch_npu
 from torch.autograd import Function
-from torch.nn import Module
-from torch import Tensor
-import torch.nn.functional as F
 from gauss_splat.gsplat_c import flash_gaussian_build_mask as _flash_gaussian_build_mask_cpp
-
 class FlashGaussianBuildMask(Function):
     @staticmethod
     # pylint: disable=too-many-arguments,huawei-too-many-arguments

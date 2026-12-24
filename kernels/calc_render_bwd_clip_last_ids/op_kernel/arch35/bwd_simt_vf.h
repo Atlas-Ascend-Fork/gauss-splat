@@ -98,6 +98,106 @@ InitPixelState(PixelState &s, int pix, __ubuf__ float *cumsumBufUb, __ubuf__ flo
     }
 }
 
+// Load per-pixel gradient seeds and coordinates from UB into PixelState.
+template <bool HasBg>
+__simt_callee__ __aicore__ inline void LoadPixelInputs(
+    PixelState& s, int pix, __ubuf__ float* vColorDepthUb,
+    __ubuf__ float* tileCoordXUb, __ubuf__ float* tileCoordYUb, __ubuf__ float* bgColorUb)
+{
+    s.vr = vColorDepthUb[VCOLOR_R_OFFSET + pix];
+    s.vg = vColorDepthUb[VCOLOR_G_OFFSET + pix];
+    s.vb = vColorDepthUb[VCOLOR_B_OFFSET + pix];
+    s.vd = vColorDepthUb[VCOLOR_VDEPTH_OFFSET + pix];
+    s.px = tileCoordXUb[pix];
+    s.py = tileCoordYUb[pix];
+    if constexpr (HasBg) {
+        s.vTbg = bgColorUb[0] * s.vr + bgColorUb[1] * s.vg + bgColorUb[2] * s.vb;
+    }
+}
+
+struct WarpYBand {
+    float minY;
+    float maxY;
+};
+
+// Precompute one gaussian's alpha >= 1/255 y-band [yLo, yHi] into padding cols [10, 11].
+// Degenerate conics, non-positive opacity, or out-of-range/NaN/Inf inputs fall back to [-BAND_INF, BAND_INF].
+__simt_callee__ __aicore__ inline void PrepareGaussianYBand(__ubuf__ float* row)
+{
+    const float bMeanX = row[ATTR_MEAN_X];
+    const float bMeanY = row[ATTR_MEAN_Y];
+    const float bC0 = row[ATTR_CONIC_0];
+    const float bC1 = row[ATTR_CONIC_1];
+    const float bC2 = row[ATTR_CONIC_2];
+    const float bOp = row[ATTR_OPACITY];
+    float bLo = -BAND_INF;
+    float bHi = BAND_INF;
+    const bool inRange = fabsf(bMeanX) <= BAND_COORD_LIMIT && fabsf(bMeanY) <= BAND_COORD_LIMIT &&
+                         bC0 > 0.0f && bC0 <= BAND_COORD_LIMIT && bC2 > 0.0f && bC2 <= BAND_COORD_LIMIT &&
+                         bOp > 0.0f && bOp < BAND_INF;
+    if (inRange) {
+        const float bAc = bC0 * bC2;
+        const float bDet = bAc - bC1 * bC1;
+        if (bDet > 0.0f && bDet >= bAc * BAND_MIN_DET_RATIO) {
+            const float bQ = logf(ALPHA_THRESHOLD / bOp) - BAND_Q_MARGIN;
+            if (bQ >= 0.0f) {
+                bLo = BAND_INF;
+                bHi = -BAND_INF;
+            } else {
+                const float bV = (-2.0f * bQ * bC0) / bDet;
+                if (bV >= 0.0f) {
+                    const float halfH = sqrtf(bV) * BAND_RADIUS_SCALE + BAND_Y_MARGIN;
+                    const float lo = bMeanY - halfH;
+                    const float hi = bMeanY + halfH;
+                    if (lo == lo && hi == hi && lo <= hi) {
+                        bLo = lo;
+                        bHi = hi;
+                    }
+                }
+            }
+        }
+    }
+    row[ATTR_YBAND_LO] = bLo;
+    row[ATTR_YBAND_HI] = bHi;
+}
+
+// Precompute y-bands for all gaussians in the batch (published by ClearBatchAccumulator's barrier).
+template <int Threads>
+__simt_callee__ __aicore__ inline void PrepareBatchYBand(__ubuf__ float* gsAttrBatchUb, int batchSize, int tid)
+{
+    for (int g = tid; g < batchSize; g += Threads) {
+        PrepareGaussianYBand(gsAttrBatchUb + g * GS_ATTR_STRIDE);
+    }
+}
+
+// Compute warp-uniform y-range across active lanes (lastRel >= 0) for one pixel slot.
+// Any out-of-range/NaN active lane widens the range to [-BAND_INF, BAND_INF] (never skips).
+__simt_callee__ __aicore__ inline WarpYBand ComputeWarpYBand(float px, float py, int64_t lastRel)
+{
+    const bool laneActive = lastRel >= 0;
+    const bool laneBounded = !laneActive || (fabsf(px) <= BAND_COORD_LIMIT && fabsf(py) <= BAND_COORD_LIMIT);
+    const bool bounded = !asc_any(static_cast<int>(!laneBounded));
+    WarpYBand wb;
+    if (bounded) {
+        wb.minY = asc_reduce_min(laneActive ? py : BAND_INF);
+        wb.maxY = asc_reduce_max(laneActive ? py : -BAND_INF);
+    } else {
+        wb.minY = -BAND_INF;
+        wb.maxY = BAND_INF;
+    }
+    return wb;
+}
+
+__simt_callee__ __aicore__ inline bool AnySlotInYBand(
+    const WarpYBand* warpYBand, int t, __ubuf__ const float* gsAttrBatchUb, bool* slotActive)
+{
+    const float2 band =
+        *reinterpret_cast<__ubuf__ const float2*>(gsAttrBatchUb + t * GS_ATTR_STRIDE + ATTR_YBAND_LO);
+    slotActive[0] = warpYBand[0].maxY >= band.x && warpYBand[0].minY <= band.y;
+    slotActive[1] = warpYBand[1].maxY >= band.x && warpYBand[1].minY <= band.y;
+    return slotActive[0] || slotActive[1];
+}
+
 // Write per-pixel state back to UB.
 __simt_callee__ __aicore__ inline void WriteBackPixel(
     const PixelState& s, int pix,
@@ -273,13 +373,16 @@ __simt_callee__ __aicore__ inline void AccumulatePixelGradient(
 
 // All warp votes stay outside the per-lane validity branches.
 template <bool HasBg, bool HasVAlpha, bool HasAlphaMax, bool HasGradAbs>
-__simt_callee__ __aicore__ inline bool ComputePixelGradients(PixelState *pixels, int t, __ubuf__ float *gsAttrBatchUb,
-                                                             PixelState &partial)
+__simt_callee__ __aicore__ inline bool ComputePixelGradients(PixelState *pixels, const bool *slotActive, int t,
+                                                             __ubuf__ float *gsAttrBatchUb, PixelState &partial)
 {
     bool contributed = false;
     const int row = t * GS_ATTR_STRIDE;
 #pragma unroll 2
     for (int p = 0; p < PIXEL_PER_THREAD; ++p) {
+        if (!slotActive[p]) {
+            continue;
+        }
         auto& pixel = pixels[p];
         pixel.valid = t <= pixel.lastRel;
         if (pixel.valid) {
@@ -292,6 +395,28 @@ __simt_callee__ __aicore__ inline bool ComputePixelGradients(PixelState *pixels,
         contributed = contributed || asc_any(static_cast<int>(pixel.valid));
     }
     return contributed;
+}
+
+template <bool HasBg, bool HasVAlpha, bool HasAlphaMax, bool HasGradAbs>
+__simt_callee__ __aicore__ inline void ProcessBatchGaussians(
+    PixelState* pixels, const WarpYBand* warpYBand,
+    __ubuf__ float* gsAttrBatchUb, __ubuf__ float* accUb, int batchSize, int lane)
+{
+    for (int t = batchSize - 1; t >= 0; --t) {
+        bool slotActive[PIXEL_PER_THREAD];
+        if (!AnySlotInYBand(warpYBand, t, gsAttrBatchUb, slotActive)) {
+            continue;
+        }
+        PixelState partial = {};
+        if (ComputePixelGradients<HasBg, HasVAlpha, HasAlphaMax, HasGradAbs>(
+                pixels, slotActive, t, gsAttrBatchUb, partial)) {
+            MergeWarpPartials<HasAlphaMax, HasGradAbs>(
+                accUb, batchSize - 1 - t, lane,
+                partial.vx, partial.vy, partial.vc0, partial.vc1, partial.vc2,
+                partial.vo, partial.r, partial.g, partial.b, partial.d,
+                partial.max_alpha, partial.grad_abs_x, partial.grad_abs_y);
+        }
+    }
 }
 
 // Clear only the live batch slots, then publish them to all SIMT threads.
@@ -370,7 +495,9 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) inline void BwdSimtCompute(
         nGauss = static_cast<int>(scalarParamsUb[SCALAR_NGAUSS]);
     }
     const bool firstBatch = scalarParamsUb[SCALAR_FIRST_BATCH] != 0;
+    static_assert(PIXEL_PER_THREAD == 2, "BwdSimtCompute assumes 2 pixels per thread");
     PixelState pixels[PIXEL_PER_THREAD];
+    WarpYBand warpYBand[PIXEL_PER_THREAD];
 #pragma unroll 2
     for (int p = 0; p < PIXEL_PER_THREAD; ++p) {
         const int pix = tid + p * Threads;
@@ -378,27 +505,13 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) inline void BwdSimtCompute(
         InitPixelState<HasBg, HasVAlpha>(pixel, pix, cumsumBufUb, lastCumsumUb, errorUb, tFinalUb, vAlphaUb,
                                          firstBatch);
         pixel.lastRel = static_cast<int64_t>(lastIdsUb[pix]) - batchStart;
-        pixel.vr = vColorDepthUb[VCOLOR_R_OFFSET + pix];
-        pixel.vg = vColorDepthUb[VCOLOR_G_OFFSET + pix];
-        pixel.vb = vColorDepthUb[VCOLOR_B_OFFSET + pix];
-        pixel.vd = vColorDepthUb[VCOLOR_VDEPTH_OFFSET + pix];
-        pixel.px = tileCoordXUb[pix];
-        pixel.py = tileCoordYUb[pix];
-        if constexpr (HasBg) {
-            pixel.vTbg = bgColorUb[0] * pixel.vr + bgColorUb[1] * pixel.vg + bgColorUb[2] * pixel.vb;
-        }
+        LoadPixelInputs<HasBg>(pixel, pix, vColorDepthUb, tileCoordXUb, tileCoordYUb, bgColorUb);
+        warpYBand[p] = ComputeWarpYBand(pixel.px, pixel.py, pixel.lastRel);
     }
+    PrepareBatchYBand<Threads>(gsAttrBatchUb, batchSize, tid);
     ClearBatchAccumulator<Threads, HasAlphaMax, HasGradAbs>(accUb, batchSize, tid);
-    for (int t = batchSize - 1; t >= 0; --t) {
-        PixelState partial = {};
-        if (ComputePixelGradients<HasBg, HasVAlpha, HasAlphaMax, HasGradAbs>(pixels, t, gsAttrBatchUb, partial)) {
-            MergeWarpPartials<HasAlphaMax, HasGradAbs>(
-                accUb, batchSize - 1 - t, lane,
-                partial.vx, partial.vy, partial.vc0, partial.vc1, partial.vc2,
-                partial.vo, partial.r, partial.g, partial.b, partial.d,
-                partial.max_alpha, partial.grad_abs_x, partial.grad_abs_y);
-        }
-    }
+    ProcessBatchGaussians<HasBg, HasVAlpha, HasAlphaMax, HasGradAbs>(
+        pixels, warpYBand, gsAttrBatchUb, accUb, batchSize, lane);
     asc_threadfence_block();
     asc_syncthreads(); // UB atomics complete before the GM scatter.
     ScatterGradient<HasAlphaMax, HasGradAbs>(vGsGm, accUb, gsIdsBatchUb, batchSize, lane, warp,

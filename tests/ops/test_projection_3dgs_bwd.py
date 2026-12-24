@@ -574,9 +574,9 @@ class TestProjectionAutogradEndToEnd(unittest.TestCase):
             width, height, 0.01, 100.)
         expected = tuple(expected_filter[i] for i in (2, 3, 6, 7, 4, 5, 1, 9, 8))
         mn, qn, sn, cn, on = device_leaves
-        # Pure config gate: camera-grad buffers are only allocated when
-        # camera_grad_enable is set, so opt in explicitly instead of relying on
-        # requires_grad auto-detection.
+        # Projection config gate: projection camera-grad buffers are only allocated
+        # when camera_grad_enable is set, so opt in explicitly instead of relying on
+        # requires_grad auto-detection. (The SH preprocess path is independent.)
         rast_ctx = None
         if refine_camera:
             rast_ctx = RastCtx()

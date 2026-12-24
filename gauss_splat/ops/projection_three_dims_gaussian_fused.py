@@ -9,7 +9,6 @@
 
 import torch
 from torch.autograd import Function
-import gauss_splat.gsplat_c as _C
 from .rast_ctx import RastCtx
 from gauss_splat.gsplat_c import (
     projection_three_dims_gaussian_forward,
@@ -93,7 +92,7 @@ class ProjectionThreeDimsGaussianFused(Function):
             support_features |= (1 << 2)
             if  quat is None or scales is None :
                 raise RuntimeError(
-                    "covars-direct path does not support foward filter (no quat/scales "
+                    "covars-direct path does not support forward filter (no quat/scales "
                     "to culling); use the quat/scales path for training.")
 
         outputs = rast_ctx.outputs_for_filter()

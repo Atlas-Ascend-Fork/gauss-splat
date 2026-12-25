@@ -217,7 +217,7 @@ class ProjectionThreeDimsGaussianFused(Function):
             cnt_flat = cnt.view(-1).int()
             if max_compact_count <= 0:
                 max_compact_count = N
-            dense_indices = dense_indices.reshape(BC, N)
+            dense_indices = dense_indices.reshape(BC, N)[:, :max_compact_count].contiguous()
 
         ### alpha max out and grad abs features (independent switches; remap to original dense ids)
         has_alpha = alpha_max is not None

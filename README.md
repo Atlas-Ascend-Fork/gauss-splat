@@ -14,7 +14,16 @@ gauss-splat是基于[CANN](https://hiascend.com/software/cann)的3D Gaussian Spl
 
 ## 📌版本配套
 
-本项目源码会跟随CANN软件版本发布，关于CANN软件版本与本项目标签的对应关系请参阅[release仓库](https://gitcode.com/cann/release-management)中的相应版本说明。
+本项目源码跟随 CANN 软件版本发布。**本 README 的系统配置与安装命令只适用于当前 master（CANN 9.2.0 组合）**；其他分支和标签页面的版本配套以下表及[release仓库](https://gitcode.com/cann/release-management)中的版本说明为准，机器可校验基线为 [constraints-cann92.txt](constraints-cann92.txt)。
+
+| 入口 / 版本 | CANN | Python | torch | torch_npu | 说明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| master（当前开发主线，推荐） | 9.2.0 及以上 | 3.12 | 2.12.0+cpu | 2.12.0.post3 | 本 README 安装命令唯一适用组合，与 constraints-cann92.txt 一致 |
+| `release_cann9.2.0` 分支页面当前 README（旧快照，勿用于 9.2.0） | 9.1.0 及以上 | >=3.12 | >=2.12.0 | >=2.12.0 | 该分支页面 README 仍为旧口径，与分支名和 master 不一致；CANN 9.2.0 请执行 master 行，该分支由维护者按发布流程同步 |
+| `v9.1.0-beta.3` / `v9.0.0` / `v8.5.0` 标签 | 8.5.0 及以上 | >=3.7 | >=2.7.1 | >=7.3.0 | 三个标签当前指向同一历史提交 347fbcd；按标签名套用 9.x 配套会冲突，历史标签以各自页面和 release 仓库为准，维护者按发布规范核对是否重打 |
+| 更早历史提交（含 8.0.RC1 文案） | 8.0.RC1 及以上 | 3.7-3.9 | - | - | 仅存在于旧历史提交，当前 master 已移除，不要与当前组合混用 |
+
+**版本选择规则：** 先确认所在页面的分支/标签是否在上表；若在，按对应行准备环境；若不在，以 release 仓库版本说明为准。若历史页面正文中的版本表与上表冲突，说明该页面是旧快照，以本表对应行和 release 仓库为准；当前开发与推荐环境始终为 master 行。“CANN 8.0.RC1 / Python 3.7-3.9”与当前“CANN 9.2.0 / Python 3.12”属于不同版本，不能混用。
 
 ## 🛠️环境准备
 
@@ -29,6 +38,8 @@ gauss-splat是基于[CANN](https://hiascend.com/software/cann)的3D Gaussian Spl
 | torch | **2.12.0+cpu** |
 | torch_npu 安装包 | **2.12.0.post3** |
 | torchvision（训练样例） | **0.27.0+cpu** |
+
+**当前 master 结论：** 本文安装命令组合为 CANN 9.2.0 / TorchNPU 产品发布版本 26.2.0 / Python 3.12 / torch 2.12.0+cpu / torch_npu 2.12.0.post3 / torchvision 0.27.0+cpu，与 [constraints-cann92.txt](constraints-cann92.txt) 一致。
 
 `26.2.0` 是昇腾 TorchNPU 的产品发布版本，不是 `torch` 或 `torch_npu` 的 pip 包版本。上述 `torch 2.12.0 / torch_npu 2.12.0.post3 / CANN 9.2.0` 配套关系见[官方版本表](https://www.hiascend.com/developer/download/compatibility)。版本约束集中在 [constraints-cann92.txt](constraints-cann92.txt)；选择其他 CANN/框架组合时，应按官方配套表一起调整，不能只升级其中一个包。
 

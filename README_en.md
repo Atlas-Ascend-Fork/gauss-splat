@@ -14,7 +14,16 @@ gauss-splat is a 3D Gaussian Splatting rendering acceleration library based on [
 
 ## Version Compatibility
 
-The source code of this project is released along with CANN software versions. For the mapping between CANN software versions and project tags, refer to the corresponding version description in the [release repository](https://gitcode.com/cann/release-management).
+This project's source is released with CANN software versions. **The system configuration and installation commands in this README apply only to the current master (CANN 9.2.0 combination).** For other branches and tags, use the mapping below and the version notes in the [release repository](https://gitcode.com/cann/release-management); [constraints-cann92.txt](constraints-cann92.txt) is the machine-checked baseline.
+
+| Entry / version | CANN | Python | torch | torch_npu | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| master (current development line, recommended) | 9.2.0 or later | 3.12 | 2.12.0+cpu | 2.12.0.post3 | Only combination used by the commands in this README; matches constraints-cann92.txt |
+| `release_cann9.2.0` branch page README (old snapshot; do not use for 9.2.0) | 9.1.0 or later | >=3.12 | >=2.12.0 | >=2.12.0 | The README on that branch page still uses the old baseline and disagrees with its branch name and master; for CANN 9.2.0 follow the master row. Maintainers will sync the branch under the release process |
+| `v9.1.0-beta.3` / `v9.0.0` / `v8.5.0` tags | 8.5.0 or later | >=3.7 | >=2.7.1 | >=7.3.0 | All three tags currently point to the same historical commit 347fbcd; applying 9.x packages by tag name will conflict. Historical tags follow their own page and the release repository; maintainers must verify whether to re-tag per the release process |
+| Earlier history (including 8.0.RC1 text) | 8.0.RC1 or later | 3.7-3.9 | - | - | Exists only in old history commits and has been removed from current master; do not mix with the current combination |
+
+**Version selection rule:** First check whether the branch/tag page you are on appears in the table above; if so, prepare the environment according to that row; otherwise follow the release repository. If a version table inside a historical page conflicts with this table, that page is an old snapshot: follow the corresponding row above and the release repository. Current development and the recommended environment are always the master row. The historical "CANN 8.0.RC1 / Python 3.7-3.9" combination and the current "CANN 9.2.0 / Python 3.12" combination belong to different releases and must not be mixed.
 
 ## Environment Preparation
 
@@ -29,6 +38,8 @@ The source code of this project is released along with CANN software versions. F
 | torch | **2.12.0+cpu** |
 | torch_npu package | **2.12.0.post3** |
 | torchvision (training examples) | **0.27.0+cpu** |
+
+**Current master conclusion:** The installation command combination in this README is CANN 9.2.0 / TorchNPU product release 26.2.0 / Python 3.12 / torch 2.12.0+cpu / torch_npu 2.12.0.post3 / torchvision 0.27.0+cpu, matching [constraints-cann92.txt](constraints-cann92.txt).
 
 `26.2.0` is the Ascend TorchNPU product release, not the pip version of `torch` or `torch_npu`. The `torch 2.12.0 / torch_npu 2.12.0.post3 / CANN 9.2.0` mapping is listed in the [official compatibility table](https://www.hiascend.com/developer/download/compatibility). Package constraints are centralized in [constraints-cann92.txt](constraints-cann92.txt). For another CANN/framework combination, update the matching versions together using the official table.
 

@@ -97,7 +97,7 @@ def render(rasterizer, size, tile_size, device="cpu"):
     def mock_pipeline(gs, camera, config, config_extra=None, rast_ctx=None):
         width, height = camera.width, camera.height
         tile_pixels = rasterizer.tile_size ** 2
-        tiles = Array(np.zeros((rasterizer.tile_grid.shape[0], tile_pixels, 3)))
+        tiles = Array(np.zeros((3, rasterizer.tile_grid.shape[0], tile_pixels)))
         image = rasterizer.tile2image(tiles, height, width)
         return image, None, None, {}
 
@@ -109,7 +109,7 @@ def render(rasterizer, size, tile_size, device="cpu"):
 class RasterizerGeometryCacheTest(unittest.TestCase):
     def test_reuses_grid_for_same_padded_geometry(self):
         rasterizer = load_rasterizer()
-        self.assertEqual(render(rasterizer, (65, 40), 32), (3, 40, 65))
+        self.assertEqual(render(rasterizer, (65, 40), 32), (40, 65, 3))
         tile_grid, pix_coord = rasterizer.tile_grid, rasterizer.pix_coord
         self.assertEqual(tile_grid.shape, (6, 2))
         self.assertEqual(pix_coord.shape, (64, 96, 2))
@@ -118,7 +118,7 @@ class RasterizerGeometryCacheTest(unittest.TestCase):
         self.assertIs(rasterizer.tile_grid, tile_grid)
         self.assertIs(rasterizer.pix_coord, pix_coord)
 
-        self.assertEqual(render(rasterizer, (66, 40), 32), (3, 40, 66))
+        self.assertEqual(render(rasterizer, (66, 40), 32), (40, 66, 3))
         self.assertIs(rasterizer.tile_grid, tile_grid)
         self.assertIs(rasterizer.pix_coord, pix_coord)
 
@@ -134,7 +134,7 @@ class RasterizerGeometryCacheTest(unittest.TestCase):
             ((129, 70), 16, "npu:0", (45, 2), (80, 144, 2)),
         ):
             with self.subTest(size=size, tile_size=tile_size, device=device):
-                self.assertEqual(render(rasterizer, size, tile_size, device), (3, size[1], size[0]))
+                self.assertEqual(render(rasterizer, size, tile_size, device), (size[1], size[0], 3))
                 self.assertIsNot(rasterizer.tile_grid, previous_grid)
                 self.assertEqual(rasterizer.tile_grid.shape, grid_shape)
                 self.assertEqual(rasterizer.pix_coord.shape, pixel_shape)

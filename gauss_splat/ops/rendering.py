@@ -162,8 +162,10 @@ class Rasterizer:
         ts = self.tile_size
         nh = self.tilenum_height
         nw = self.tilenum_width
-        rendered_image = rendered_image.reshape(nh, nw, ts, ts, -1).transpose(1, 2).reshape(nh * ts, nw * ts, -1)
-        return rendered_image.permute(2, 0, 1)[:, :height, :width]
+        channels = rendered_image.shape[0]
+        rendered_image = rendered_image.view(channels, nh, nw, ts, ts).permute(1, 3, 2, 4, 0)
+        rendered_image = rendered_image.reshape(nh * ts, nw * ts, channels)
+        return rendered_image[:height, :width]
 
     def get_render_input(self, gs, depths, _cam_view):
         means2d, colors, opacities, conics = gs
@@ -470,24 +472,17 @@ class Rasterizer:
                     bg_color,
                     rast_ctx,
                 )
-                cf_render_colors = self.tile2image(
-                    cf_render_colors.permute(1, 2, 0), height, width
-                )
-                # simt backend returns depth as [T, P]
+                cf_render_colors = self.tile2image(cf_render_colors, height, width)
+                # depths: clip_lastids returns [T, P], clip_gsids returns [1, T, P].
                 if cf_render_depths.dim() == 2:
-                    cf_render_depths = cf_render_depths.unsqueeze(-1)
-                cf_render_depths = self.tile2image(
-                    cf_render_depths.permute(1, 2, 0), height, width
-                )
-                # alpha [T, P] -> [1, T, P] -> tile2image [1, H, W] -> [H, W, 1]
-                # clip_gsids (A2/A3) 没有 alpha 输出，此时保持 None。
+                    cf_render_depths = cf_render_depths.unsqueeze(0)
+                cf_render_depths = self.tile2image(cf_render_depths, height, width)
+                # alpha [T, P] -> [1, T, P]; clip_gsids (A2/A3) 没有 alpha 输出，此时保持 None。
                 if cf_render_alpha is not None:
-                    cf_render_alpha = cf_render_alpha.unsqueeze(-1).permute(2, 0, 1)
-                    cf_render_alpha = self.tile2image(cf_render_alpha, height, width)
-                    cf_render_alpha = cf_render_alpha.permute(1, 2, 0)
+                    cf_render_alpha = self.tile2image(cf_render_alpha.unsqueeze(0), height, width)
 
-                render_colors.append(cf_render_colors.permute(1, 2, 0))
-                render_depths.append(cf_render_depths.permute(1, 2, 0))
+                render_colors.append(cf_render_colors)
+                render_depths.append(cf_render_depths)
                 render_alphas.append(cf_render_alpha)
         render_colors = torch.stack(render_colors)
         render_depths = torch.stack(render_depths)

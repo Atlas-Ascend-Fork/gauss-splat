@@ -63,7 +63,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     const int64_t n64 = n;
     const int64_t expectBlocks = (n64 + 895) / 896;
-    if (n <= 0 || m < 0 || clones < 0 || splits < 0 || blocks < 0 || kdc < 0 || ksh < 0 || kdo < 0 || kro < 0) {
+    if (n <= 0 || clones < 0 || splits < 0 || kdc < 0 || ksh < 0 || kdo < 0 || kro < 0) {
         OP_LOGE(context->GetNodeName(),
                 "invalid counts: n=%d m=%d clones=%d splits=%d blocks=%d kdc=%d ksh=%d kdo=%d kro=%d", n, m, clones,
                 splits, blocks, kdc, ksh, kdo, kro);
@@ -93,10 +93,6 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
         OP_LOGE(context->GetNodeName(),
                 "feature channel mismatch: fdc=%d/kdc=%d fsh=%d/ksh=%d fdo=%d/kdo=%d fro=%d/kro=%d", fdc, kdc, fsh, ksh,
                 fdo, kdo, fro, kro);
-        return ge::GRAPH_FAILED;
-    }
-    if (blocks <= 0) {
-        OP_LOGE(context->GetNodeName(), "blocks(%d) must be positive, n=%d", blocks, n);
         return ge::GRAPH_FAILED;
     }
     const uint32_t blockDim = coreNum < static_cast<uint32_t>(blocks) ? coreNum : static_cast<uint32_t>(blocks);

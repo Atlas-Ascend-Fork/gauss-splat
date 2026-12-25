@@ -17,9 +17,10 @@ class ShPreprocess(Function):
     """Compute camera-to-Gaussian unit directions in channel-first layout."""
 
     @staticmethod
-    def forward(ctx, camtoworlds: torch.Tensor, means: torch.Tensor) -> torch.Tensor:
+    def forward(ctx, camtoworlds: torch.Tensor, means: torch.Tensor, camera_grad_enable: bool = False) -> torch.Tensor:
         rays_d = sh_preprocess_fwd(camtoworlds, means)
         ctx.save_for_backward(means, camtoworlds, rays_d)
+        ctx.camera_grad_enable = camera_grad_enable
         return rays_d
 
     @staticmethod
@@ -27,10 +28,10 @@ class ShPreprocess(Function):
         means, camtoworlds, rays_d = ctx.saved_tensors
         v_means = sh_preprocess_bwd(means, camtoworlds, rays_d, v_rays_d)
         v_camtoworlds = None
-        if ctx.needs_input_grad[0]:
+        if ctx.camera_grad_enable:
             v_camtoworlds = torch.zeros_like(camtoworlds)
             v_camtoworlds[0, :3, 3] = -v_means.sum(dim=1)
-        return v_camtoworlds, v_means
+        return v_camtoworlds, v_means, None
 
 
 sh_preprocess = ShPreprocess.apply

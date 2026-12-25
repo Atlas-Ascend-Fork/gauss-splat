@@ -57,7 +57,7 @@ class ConfigData(NamedTuple):
     alpha_max_enable: bool = False       # 是否计算Per-Gaussian 最大α_T
     grad_abs_enable: bool = False        # 是否计算绝对值梯度
     bbox_mult: float = 1.0               # FastGS紧凑盒乘数：内核级tile覆盖盒收缩（1.0=原行为），误用仅优雅降质
-    camera_grad_enable: bool = False     # 仅控制投影反向相机位姿梯度缓冲（v_viewmats/v_ks）
+    camera_grad_enable: bool = False     # 统一控制所有相机位姿梯度（投影 v_viewmats/v_ks + SH 路径 camtoworlds 平移梯度）
 
 
 class ConfigExtra(NamedTuple):
@@ -342,7 +342,7 @@ class Rasterizer:
                 alphas, meta)
 
         camtoworlds = torch.inverse(viewmats)
-        rays_d = sh_preprocess(camtoworlds, means)   # [B, 3, N] unit dirs
+        rays_d = sh_preprocess(camtoworlds, means, config.camera_grad_enable)   # [B, 3, N] unit dirs
         k = (sh_degree + 1) ** 2
         colors = spherical_harmonics(
             sh_degree,

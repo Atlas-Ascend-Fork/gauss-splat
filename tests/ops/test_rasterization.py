@@ -623,11 +623,12 @@ class TestRasterizerSignalRemap(TestCase):
 
 
 class TestRasterizerPoseRefine(TestCase):
-    """Config-driven projection camera-gradient buffers (camera_grad_enable) on arch35.
+    """Config-driven camera pose gradient gating (camera_grad_enable) on arch35.
 
-    camera_grad_enable only gates the projection-backward v_viewmats/v_ks outputs;
-    the sh_preprocess direction path always returns a camtoworlds translation gradient
-    when the input requires grad, independent of this flag.
+    camera_grad_enable uniformly gates all camera pose gradients: both the
+    projection-backward v_viewmats/v_ks outputs and the sh_preprocess camtoworlds
+    translation gradient. When off, neither path returns camera gradients even if
+    the inputs require grad.
     """
 
     N = 64
@@ -688,6 +689,7 @@ class TestRasterizerPoseRefine(TestCase):
         self.assertGreater(float(ksb.abs().sum()), 0.0)
         self.assertIsNotNone(cam.grad)
         self.assertIsNotNone(ks.grad)
+        self.assertGreater(float(cam.grad[0, :3, 3].abs().sum()), 0.0)
 
     def test_camera_grad_enable_off_skips_camera_buffers(self):
         cam, ks, vm, ksb = self._run(pose=False, require_camera_grad=False)
@@ -696,18 +698,16 @@ class TestRasterizerPoseRefine(TestCase):
         self.assertIsNone(cam.grad)
         self.assertIsNone(ks.grad)
 
-    def test_camera_grad_enable_off_gates_projection_buffers_only(self):
-        # camera_grad_enable only gates the projection-backward camera-gradient buffers:
-        # without it v_viewmats/v_ks are NOT allocated and ks (only consumed by the
-        # projection) gets no gradient, even if requires_grad is set. The sh_preprocess
-        # path is independent and still returns the camtoworlds translation gradient.
+    def test_camera_grad_enable_off_gates_all_camera_grads(self):
+        # camera_grad_enable uniformly gates all camera pose gradients: without it
+        # v_viewmats/v_ks are NOT allocated, ks (only consumed by the projection)
+        # gets no gradient, and the sh_preprocess direction path does not return the
+        # camtoworlds translation gradient either, even if requires_grad is set.
         cam, ks, vm, ksb = self._run(pose=False, require_camera_grad=True)
         self.assertIsNone(vm)
         self.assertIsNone(ksb)
         self.assertIsNone(ks.grad)
-        self.assertIsNotNone(cam.grad)
-        self.assertGreater(float(cam.grad[0, :3, 3].abs().sum()), 0.0)
-        self.assertEqual(float(cam.grad[0, :3, :3].abs().sum()), 0.0)
+        self.assertIsNone(cam.grad)
 
     def _gen_numeric_splats(self, pose):
         # Single large Gaussian covering the whole 32x32 image: every pixel is well

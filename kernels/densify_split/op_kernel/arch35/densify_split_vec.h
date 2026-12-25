@@ -140,13 +140,12 @@ __aicore__ inline void densify_split_vec(GM_ADDR means_, GM_ADDR quats_, GM_ADDR
             (__gm__ float *)(raw_scales).GetPhyAddr(), (__gm__ float *)(raw_opacity).GetPhyAddr(),
             (__gm__ float *)(dc).GetPhyAddr(), (__gm__ float *)(sh).GetPhyAddr(),
             (__gm__ float *)(features_do).GetPhyAddr(), (__gm__ float *)(ro).GetPhyAddr(),
-            (__ubuf__ int *)(flags).GetPhyAddr(),
-            (__gm__ int *)(bases).GetPhyAddr(), (__ubuf__ int *)(ranks).GetPhyAddr(),
-            (__ubuf__ float *)(result_buf).GetPhyAddr(), (__gm__ float *)(om).GetPhyAddr(),
-            (__gm__ float *)(oq).GetPhyAddr(), (__gm__ float *)(os).GetPhyAddr(), (__gm__ float *)(oo).GetPhyAddr(),
-            (__gm__ float *)(odc).GetPhyAddr(), (__gm__ float *)(osh).GetPhyAddr(), (__gm__ float *)(odo).GetPhyAddr(),
-            (__gm__ float *)(oro).GetPhyAddr(), start_1, count_1, n, m, clones, splits, block_1, blocks, fdc, fsh, fdo,
-            fro);
+            (__ubuf__ int *)(flags).GetPhyAddr(), (__gm__ int *)(bases).GetPhyAddr(),
+            (__ubuf__ int *)(ranks).GetPhyAddr(), (__ubuf__ float *)(result_buf).GetPhyAddr(),
+            (__gm__ float *)(om).GetPhyAddr(), (__gm__ float *)(oq).GetPhyAddr(), (__gm__ float *)(os).GetPhyAddr(),
+            (__gm__ float *)(oo).GetPhyAddr(), (__gm__ float *)(odc).GetPhyAddr(), (__gm__ float *)(osh).GetPhyAddr(),
+            (__gm__ float *)(odo).GetPhyAddr(), (__gm__ float *)(oro).GetPhyAddr(), start_1, count_1, n, m, clones,
+            splits, block_1, blocks, fdc, fsh, fdo, fro);
         buf_cnt = buf_cnt + 1;
     }
 }

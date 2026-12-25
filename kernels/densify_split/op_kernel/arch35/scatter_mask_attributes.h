@@ -14,9 +14,9 @@
 __simt_vf__ __launch_bounds__(1024) inline void scatter_mask_attributes(
     __gm__ float *means, __gm__ float *quats, __gm__ float *raw_scales, __gm__ float *raw_opacity, __gm__ float *dc,
     __gm__ float *sh, __gm__ float *features_do, __gm__ float *ro, __ubuf__ int *flags, __gm__ int *bases,
-    __ubuf__ int *ranks, __ubuf__ float *result, __gm__ float *om, __gm__ float *oq, __gm__ float *os,
-    __gm__ float *oo, __gm__ float *odc, __gm__ float *osh, __gm__ float *odo, __gm__ float *oro, int start,
-    int count, int n, int m, int clones, int splits, int block, int blocks, int fdc, int fsh, int fdo, int fro)
+    __ubuf__ int *ranks, __ubuf__ float *result, __gm__ float *om, __gm__ float *oq, __gm__ float *os, __gm__ float *oo,
+    __gm__ float *odc, __gm__ float *osh, __gm__ float *odo, __gm__ float *oro, int start, int count, int n, int m,
+    int clones, int splits, int block, int blocks, int fdc, int fsh, int fdo, int fro)
 {
     for (int lane = Simt::GetThreadIdx<0>(); lane < count; lane += Simt::GetThreadNum<0>()) {
         int source = start + lane;

@@ -41,6 +41,6 @@ extern "C" __global__ __aicore__ void densify_split(GM_ADDR means, GM_ADDR quats
     int edc = tiling_data.edc;
     int sample_cols = tiling_data.sample_cols;
     densify_split_vec(means, quats, raw_scales, raw_opacity, scales, opacity, dc, sh, features_do, ro, clone_mask,
-                      split_mask, noise, om, oq, os, oo, odc, osh, odo, oro, workspace, n, m, clones, splits, kdc,
-                      ksh, kdo, kro, fdc, fsh, fdo, fro, blocks, long_axis, edc, sample_cols);
+                      split_mask, noise, om, oq, os, oo, odc, osh, odo, oro, workspace, n, m, clones, splits, kdc, ksh,
+                      kdo, kro, fdc, fsh, fdo, fro, blocks, long_axis, edc, sample_cols);
 }

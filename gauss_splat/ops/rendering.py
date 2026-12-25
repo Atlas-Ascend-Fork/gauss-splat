@@ -644,8 +644,8 @@ class Rasterizer:
         # alpha_max / grad_abs are produced by the projection backward and consumed
         # by cube_based_splatting, so they are always enabled on this backend.
         output_config = OutputConfig(
-            alpha_max_enable=config.alpha_max_enable,
-            grad_abs_enable=config.grad_abs_enable,
+            alpha_max_enable=True,
+            grad_abs_enable=True,
             camera_grad_enable=config.camera_grad_enable,
         )
         rast_ctx.prealloc_if_need(B, C, num_gs, means.device, output_config)

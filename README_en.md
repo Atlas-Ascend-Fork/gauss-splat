@@ -4,6 +4,7 @@ English | [简体中文](./README.md)
 
 ## Latest News
 
+- [2026/12] Added the A5 (Ascend 950) fused densification operator `aclnnDensifySplit`, which completes clone/split mask compaction, child geometry computation, and attribute scattering in a single launch.
 - [2026/10] Added support for Ascend 950PR/Ascend 950DT products, along with SIMT rendering, FusedSSIM, and other operators.
 - [2026/07] The gauss-splat project is initially launched, with open-source operators supporting Atlas A2/A3 series products.
 - [2026/07] Supports core 3D Gaussian Splatting operators, including spherical harmonics, covariance computation, projection, sorting, and filtering.
@@ -165,6 +166,7 @@ print(f"Rendered depth shape: {render_depths.shape}")  # (1, 1080, 1920, 1)
 | `fused_ssim`                           | Fused SSIM (structural similarity) forward/backward computation for training loss; supports an optional mask weight (returns the whole-batch weighted-mean scalar; mask is supported on A5 only) and automatic backward propagation |
 | `Rasterizer`                           | Complete rasterizer (recommended), encapsulates the complete rendering pipeline (projection + sorting + tile construction + rendering computation)                            |
 | `get_render_schedule_cpp`              | Rendering schedule helper, obtains rendering schedule information (internal helper function)                                                   |
+| `color_exposure`                       | Applies exposure processing to Gaussian colors, supports automatic backward propagation |
 
 **Detailed Interface Description**: For specific parameters and return values of each API, refer to the [API Reference Documentation](docs/en/gauss_splat_api_en.md).
 
@@ -188,6 +190,9 @@ For advanced users who need to directly call underlying operators, this project 
 |  12  | CalcRenderBwdClipLastids       | `gauss_splat.gsplat_c.calc_render_bwd_clip_last_ids`          | A5                | [API Documentation](docs/en/kernels/aclnnCalcRenderBwdClipLastids_en.md)                |
 |  13  | FusedSsimForward                   | `gauss_splat.gsplat_c.fused_ssim_forward`                     | A2/A3/A5          | [API Documentation](docs/en/kernels/aclnnFusedSsimForward_en.md)                   |
 |  14  | FusedSsimBackward                  | `gauss_splat.gsplat_c.fused_ssim_backward`                    | A2/A3/A5          | [API Documentation](docs/en/kernels/aclnnFusedSsimBackward_en.md)                  |
+|  15  | ColorExposureFwd                  | `gauss_splat.gsplat_c.color_exposure_fwd`                      | A5                | [API Documentation](docs/en/kernels/aclnnColorExposureFwd_en.md)                 |
+|  16  | ColorExposureBwd                  | `gauss_splat.gsplat_c.color_exposure_bwd`                      | A5                | [API Documentation](docs/en/kernels/aclnnColorExposureBwd_en.md)                 |
+|  17  | DensifySplit                       | `gauss_splat.gsplat_c.densify_split`                           | A5                | [API Documentation](docs/en/kernels/aclnnDensifySplit_en.md)                       |
 
 **Note**: Directly calling underlying operators requires manual handling of shape transformations and memory management. Using the high-level Python API is recommended.
 
@@ -206,6 +211,7 @@ gauss-splat/
 │   │   ├── fused_ssim.py                # Fused SSIM (training loss)
 │   │   ├── rendering.py                 # Rasterizer class
 │   │   └── get_render_schedule.py       # Helper functions
+│   │   └── color_exposure.py        # Color exposure operator
 │   ├── csrc/               # C++ binding implementation
 ├── kernels/                # Ascend C operator implementation (low-level)
 │   ├── spherical_harmonics_forward/
@@ -221,7 +227,10 @@ gauss-splat/
 │   ├── calc_render_bwd_clip_last_ids/
 │   ├── fused_ssim_forward/
 │   ├── fused_ssim_backward/
-│   └── flash_gaussian_build_mask/
+│   ├── flash_gaussian_build_mask/
+│   ├── color_exposure_fwd/
+│   ├── color_exposure_bwd/
+│   └── densify_split/
 ├── docs/                   # Documentation directory
 │   ├── zh/kernels/         # Chinese ACLNN operator API documentation
 │   └── en/kernels/         # English ACLNN operator API documentation
@@ -268,7 +277,7 @@ python -B -m unittest discover -s "$REPO/tests/host" -p 'test_*.py' -v
 
 The cases in `tests/ops/` can also be run individually, for example `python "$REPO/tests/ops/test_calc_render_fwd.py"`; `perf_benchmark_rasterization.py` in that directory is a performance benchmark script, not a test case.
 
-`tests/ops/test_calc_render_bg_color.py` and `tests/ops/test_color_exposure.py` are A5-only cases and are skipped automatically based on `gauss_splat.gsplat_c.use_arch35`; they show as skipped on A2/A3.
+`tests/ops/test_calc_render_bg_color.py` and `tests/ops/test_color_exposure.py` are A5-only cases and are skipped automatically based on `gauss_splat.gsplat_c.use_arch35`; they show as skipped on A2/A3. `tests/ops/test_densify_split.py` also depends on the A5 binding and must be run on an A5 build and device (the `densify_split` binding is not registered on A2/A3).
 
 ### C++ Operator Tests
 

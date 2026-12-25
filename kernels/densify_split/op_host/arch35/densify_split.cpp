@@ -25,13 +25,17 @@ namespace optiling {
 static ge::graphStatus TilingFunc(gert::TilingContext *context)
 {
     // set block size
-    auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    uint32_t coreNum = ascendcPlatform.GetCoreNumAic();
-    if (coreNum == 0) {
-        OP_LOGE(context->GetNodeName(), "GetCoreNumAic() returned 0, platform info abnormal");
+    auto platformInfo = context->GetPlatformInfo();
+    if (platformInfo == nullptr) {
+        OP_LOGE(context->GetNodeName(), "platform info is null");
         return ge::GRAPH_FAILED;
     }
-    context->SetBlockDim(coreNum);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
+    uint32_t coreNum = ascendcPlatform.GetCoreNumAiv();
+    if (coreNum == 0) {
+        OP_LOGE(context->GetNodeName(), "GetCoreNumAiv() returned 0, platform info abnormal");
+        return ge::GRAPH_FAILED;
+    }
     context->SetDynUBufSize(221184);
 
     DensifySplitTilingData tiling;
@@ -59,7 +63,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
 
     const int64_t n64 = n;
     const int64_t expectBlocks = (n64 + 895) / 896;
-    if (n <= 0 || m < 0 || clones < 0 || splits < 0 || blocks < 0 || kdc < 0 || ksh < 0 || kdo < 0 || kro < 0) {
+    if (n <= 0 || clones < 0 || splits < 0 || kdc < 0 || ksh < 0 || kdo < 0 || kro < 0) {
         OP_LOGE(context->GetNodeName(),
                 "invalid counts: n=%d m=%d clones=%d splits=%d blocks=%d kdc=%d ksh=%d kdo=%d kro=%d", n, m, clones,
                 splits, blocks, kdc, ksh, kdo, kro);
@@ -84,12 +88,22 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
                 expectSampleCols, long_axis, splits);
         return ge::GRAPH_FAILED;
     }
-    if (fdc != 3 * kdc || fsh != 3 * ksh || fdo != kdo || fro != kro) {
+    if (static_cast<int64_t>(fdc) != 3LL * static_cast<int64_t>(kdc) ||
+        static_cast<int64_t>(fsh) != 3LL * static_cast<int64_t>(ksh) || fdo != kdo || fro != kro) {
         OP_LOGE(context->GetNodeName(),
                 "feature channel mismatch: fdc=%d/kdc=%d fsh=%d/ksh=%d fdo=%d/kdo=%d fro=%d/kro=%d", fdc, kdc, fsh, ksh,
                 fdo, kdo, fro, kro);
         return ge::GRAPH_FAILED;
     }
+    const uint32_t blockDim = coreNum < static_cast<uint32_t>(blocks) ? coreNum : static_cast<uint32_t>(blocks);
+    constexpr uint32_t batchModeSchedule = 1;
+    context->SetBlockDim(blockDim);
+    const auto scheduleRet = context->SetScheduleMode(batchModeSchedule);
+    if (scheduleRet != ge::GRAPH_SUCCESS) {
+        OP_LOGE(context->GetNodeName(), "SetScheduleMode failed");
+        return scheduleRet;
+    }
+
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
 

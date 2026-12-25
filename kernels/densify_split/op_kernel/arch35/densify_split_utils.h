@@ -10,16 +10,19 @@
 
 #pragma once
 #include "kernel_operator.h"
+#include "simt_api/device_functions.h"
+#include "simt_api/device_sync_functions.h"
 
 using namespace AscendC;
 
-#define ALLVEC_READY(iiii, append_to_pipe) CrossCoreSetFlag<0x0, append_to_pipe>(iiii)
+constexpr int CACHE_LINE_BYTES = 128;
+constexpr int CACHE_LINE_INTS = CACHE_LINE_BYTES / sizeof(int);
 
-#ifdef __DAV_C310__
-#define ALLVEC_WAIT(iiii, append_to_pipe) CrossCoreWaitFlag<0x0, append_to_pipe>(iiii)
-#else
-#define ALLVEC_WAIT(iiii, append_to_pipe) CrossCoreWaitFlag(iiii)
-#endif
+__aicore__ inline void SyncAIVAll()
+{
+    PipeBarrier<PIPE_ALL>();
+    SyncAll<true>();
+}
 
 __aicore__ inline int CeilDiv(int a, int b)
 {
@@ -74,6 +77,8 @@ public:
     }
 
 private:
-    TBuf<pos> buf1, buf2;
-    LocalTensor<T> tsr1, tsr2;
+    TBuf<pos> buf1;
+    TBuf<pos> buf2;
+    LocalTensor<T> tsr1;
+    LocalTensor<T> tsr2;
 };

@@ -11,6 +11,7 @@
 #define CSRC_FUNCTIONS_H_
 
 #include <ATen/ATen.h>
+#include <vector>
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> calc_render_fwd_double_clip_gsids(const at::Tensor &gs,
     const at::Tensor &tileCoords, const at::Tensor &offsets, const at::Tensor &gsIds);
@@ -78,13 +79,27 @@ calc_render_bwd_clip_last_ids(const at::Tensor &vColor, const at::Tensor &vDepth
                               const c10::optional<at::Tensor> &bgColor, const c10::optional<at::Tensor> &vAlpha,
                               const c10::optional<at::Tensor> &alphaMax, const c10::optional<at::Tensor> &gradAbs);
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-fused_ssim_forward(at::Tensor &img1, at::Tensor &img2, at::Tensor &weight, int window_size);
+// Fused SSIM forward. arch35: (score[1], v_mu1, v_mu2, v_s12, v_s11) where the four derivative maps
+// saved for backward are: v_mu1 = ds/dmu1 (mu1 = G(x)), v_mu2 = ds/dmu2 (mu2 = G(y)),
+// v_s12 = ds/ds12 (s12 = G(x*y)), v_s11 = ds/ds11 (s11 = G(x^2); same as s22 = G(y^2),
+// implementation carries the common factor 2); all four already include the M / D_safe
+// normalization (D = sum(M), D_safe = D > 0 ? D : 1; without mask M = 1, D_safe = N = B*C*H*W);
+// arch22 (mask unsupported): (ssim_map, mu1, mu2, S11, S22, S12).
+// img1/img2: [B,C,H,W] float32; weight: [16] 1-D Gaussian window;
+// mask: optional [B,1,H,W]; window_size: odd in [1,15].
+std::vector<at::Tensor> fused_ssim_forward(const at::Tensor &img1, const at::Tensor &img2,
+                                           const at::Tensor &weight, const c10::optional<at::Tensor> &mask,
+                                           int window_size);
 
+// Fused SSIM backward. arch35: grad = scalar grad_score (numel == 1), v_mu1/v_mu2/v_s12/v_s11 =
+// derivative maps saved by forward, already normalized by M / D_safe (D = sum(M),
+// D_safe = D > 0 ? D : 1), s22 = None. arch22: grad = grad_ssim_map [B,C,H,W], the four tensor
+// slots carry mu1, mu2, S12, S11 and s22 carries S22. Returns (dx, dy).
 std::tuple<at::Tensor, at::Tensor>
-fused_ssim_backward(at::Tensor &grad_ssim_map, at::Tensor &img1, at::Tensor &img2, at::Tensor &weight,
-                    at::Tensor &mu1, at::Tensor &mu2, at::Tensor &s11, at::Tensor &s22, at::Tensor &s12,
-                    int window_size, int need_grad_img2);
+fused_ssim_backward(const at::Tensor &grad, const at::Tensor &img1, const at::Tensor &img2,
+                    const at::Tensor &weight, const at::Tensor &v_mu1, const at::Tensor &v_mu2,
+                    const at::Tensor &v_s12, const at::Tensor &v_s11,
+                    const c10::optional<at::Tensor> &s22, int window_size);
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> color_exposure_fwd(
     at::Tensor& colors, at::Tensor& means2d, at::Tensor& exposure, at::Tensor& cnt,

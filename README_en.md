@@ -162,7 +162,7 @@ print(f"Rendered depth shape: {render_depths.shape}")  # (1, 1080, 1920, 1)
 | `gaussian_sort`                        | Gaussian sphere depth sorting, performs tile-based depth sorting on Gaussian spheres for the rendering pipeline                                 |
 | `flash_gaussian_build_mask`            | Flash rendering mask construction, builds the masks and indices required for Flash Gaussian Splatting rendering                              |
 | `gaussian_filter`                      | Gaussian sphere filtering (low-level API), independent filtering operator, typically called automatically within `projection_three_dims_gaussian_fused` |
-| `fused_ssim`                           | Fused SSIM (structural similarity) forward/backward computation for training loss, supports automatic backward propagation                              |
+| `fused_ssim`                           | Fused SSIM (structural similarity) forward/backward computation for training loss; supports an optional mask weight (returns the whole-batch weighted-mean scalar; mask is supported on A5 only) and automatic backward propagation |
 | `Rasterizer`                           | Complete rasterizer (recommended), encapsulates the complete rendering pipeline (projection + sorting + tile construction + rendering computation)                            |
 | `get_render_schedule_cpp`              | Rendering schedule helper, obtains rendering schedule information (internal helper function)                                                   |
 

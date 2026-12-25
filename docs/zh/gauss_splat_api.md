@@ -372,22 +372,31 @@ lb_sched_tensor = gauss_splat.get_render_schedule_cpp(
 
 ### 9. fused_ssim
 
-**功能**: 计算结构相似度（SSIM），支持自动求导。
+**功能**: 计算结构相似度（SSIM）的 mask 加权均值（3DGS 语义：方差不做截断，C1 = 1e-4，C2 = 9e-4），支持自动求导。底层按架构分流：A5（arch35）为融合算子 `aclnnFusedSsimForward` / `aclnnFusedSsimBackward`（[aclnnFusedSsimForward](kernels/aclnnFusedSsimForward.md)、[aclnnFusedSsimBackward](kernels/aclnnFusedSsimBackward.md)）；A2/A3（arch22）经保留的 arch22 接口算子（`ssim_map + 5 个窗口矩`）提供相同的标量接口，但**不支持 `mask`**（传 `mask` 会抛 `ValueError`）。
 
 **位置**: `gauss_splat.fused_ssim`
 
 **参数**:
 
-- `img1` (Tensor): 图像，形状 (B, C, H, W)，float32
-- `img2` (Tensor): 图像，形状 (B, C, H, W)，float32
-- `window_size` (int): 窗口大小，默认 7
-- `sigma` (float): 高斯窗口标准差，默认 0.75
-- `size_average` (bool): 是否取平均值，默认 True
-- `reduction` (str, optional): "mean"、"sum" 或 "none"；指定时覆盖 `size_average`
+- `img1` (Tensor): 图像，形状 (B, C, H, W) 或 (C, H, W)，float32，位于 NPU（(C, H, W) 在 Python 层经 unsqueeze(0) 归一化为 (B, C, H, W)）；元素个数不超过 2^31-1，H、W 均不超过 2^31-1-1024（int32 tile 几何余量）
+- `img2` (Tensor): 图像，形状 (B, C, H, W) 或 (C, H, W)，float32，须与 `img1` 同形状、同设备（同样满足元素个数 ≤ 2^31-1、H/W ≤ 2^31-1-1024）
+- `window_size` (int): 高斯窗大小，奇数 1~15，默认 7
+- `sigma` (float): 高斯窗标准差，默认 0.75
+- `mask` (Tensor, 可选): 逐像素权重 `M`，float32，形状 (H, W)、(B, H, W) 或 (B, 1, H, W)，前两种在 Python 层分别经 unsqueeze 归一化为 (B, 1, H, W)（(H, W) 广播到各批次），再按通道广播到 (B, C, H, W)；取值须非负且有限，允许分数权重；负数、NaN、±Inf 不报错，计算时按 0 净化（不参与任何输出统计）；`None` 表示全 1 权重。不支持对 `mask` 求梯度
 
 **返回值**:
 
-- `ssim` (Tensor): "mean" 或 "sum" 时为标量；"none" 时形状为 (B,)
+- `ssim` (Tensor): 0 维标量（mask 加权均值）；反向传播经 `aclnnFusedSsimBackward` 得到 `img1` / `img2` 的梯度，形状与输入一致
+
+**示例**:
+
+```python
+ssim = gauss_splat.fused_ssim(img1, img2, window_size=11, sigma=0.75, mask=loss_mask)   # 0 维标量
+loss = 1.0 - ssim
+loss.backward()
+```
+
+> 底层绑定按架构不同：arch35 下 `gauss_splat.gsplat_c.fused_ssim_forward(img1, img2, weight, mask, window_size)` 返回 5 元组 `(score, v_mu1, v_mu2, v_s12, v_s11)`（四张导数系数图含义：`v_mu1` 为 s 对 mu1=G(x) 的导数系数，`v_mu2` 为 s 对 mu2=G(y) 的导数系数，`v_s12` 为 s 对 s12=G(x·y) 的导数系数，`v_s11` 为 s 对 s11=G(x²) 的导数系数且与 s22=G(y²) 相同、实现含公共因子 2；四图均已含 `M / D_safe` 归一化，为前向的原样输出），`gauss_splat.gsplat_c.fused_ssim_backward(grad_score, img1, img2, weight, v_mu1, v_mu2, v_s12, v_s11, None, window_size)` 返回 `(dx, dy)`（反向直接以 `grad_score` 缩放）；arch22 下使用同名绑定：前向返回 `(ssim_map, mu1, mu2, S11, S22, S12)`；反向入参顺序为 `grad_ssim_map, img1, img2, weight, mu1, mu2, S12, S11, S22, window_size`（绑定层内部重排为 arch22 aclnn 的 `mu1, mu2, S11, S22, S12` 顺序），由 Python 层封装为上述统一 API，但不支持 `mask`（传 `mask` 抛 `ValueError`）。`weight` 为 `gauss_splat.ops.fused_ssim.make_ssim_weight(window_size, sigma)` 构造的长度 16 高斯窗。`grad_score` 入口仅要求 numel==1，绑定层接受 0 维或 `[1,1]` 等任意单元素形状并在调用前 reshape 为 `(1,)`（直接调用 aclnn 时要求 shape 严格为 `(1,)`）。
 
 ---
 

@@ -54,16 +54,11 @@ def _masked_l1(pred, gt, mask):
 def _masked_ssim(img1, img2, mask, window_size=11, sigma=0.75):
     """掩码加权 SSIM：img1/img2 [B,C,H,W]，mask [B,1,H,W]（arch35 fused 实现）。
 
-    FusedSSIM 返回逐通道 ssim_map [B,C,H,W]，numer 已按通道求和，因此 denom
-    只需除以掩码像素数（不能再乘通道数，否则会被额外缩小 C 倍）。
+    fused_ssim（新接口）直接返回整批的 mask 加权均值标量
+    score = sum(M * s) / D，其中 M 为广播到 [B,C,H,W] 的 mask、D = sum(M)，
+    不再返回逐通道 ssim_map 由调用方自行加权。
     """
-    from gauss_splat.ops.fused_ssim import FusedSSIM, make_ssim_weight
-    weight = make_ssim_weight(window_size, sigma, img1.device, img1.dtype)
-    ssim_map = FusedSSIM.apply(img1.contiguous(), img2.contiguous(),
-                               weight, window_size)
-    numer = (ssim_map * mask).sum(dim=(-1, -2))
-    denom = mask.sum(dim=(-1, -2)) + 1.0
-    return (numer / denom).mean()
+    return fused_ssim(img1, img2, window_size=window_size, sigma=sigma, mask=mask)
 
 
 def _psnr_masked(pred, gt, mask):

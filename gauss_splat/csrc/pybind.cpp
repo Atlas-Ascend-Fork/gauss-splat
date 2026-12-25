@@ -66,6 +66,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gaussian_filter", &gaussian_filter);
 
     m.def("fused_ssim_forward", &fused_ssim_forward);
-
     m.def("fused_ssim_backward", &fused_ssim_backward);
 }

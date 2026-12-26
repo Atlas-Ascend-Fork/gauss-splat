@@ -41,7 +41,7 @@ Renders 3D Gaussian point clouds to 2D images.
   - `bg_color` (Tensor/tuple/list, optional): background RGB for A5 `clip_lastids`, shape (3,); None disables it; passing it enables background blending; the Tensor may have `requires_grad`.
   - `alpha_max_enable` (bool, optional): whether to preallocate and expose the per-Gaussian max `α·T` densification signal on A5 `clip_lastids`; default False. This switch is fixed at initialization time and cannot be changed at runtime.
   - `grad_abs_enable` (bool, optional): whether to preallocate and expose the absolute-gradient densification signal on A5 `clip_lastids`; default False. This switch is fixed at initialization time and cannot be changed at runtime.
-  - `camera_grad_enable` (bool, optional): whether to enable projection-backward camera pose (view matrix / intrinsics) gradient outputs on A5; default False. **Controls projection-backward outputs only**: `v_viewmats`/`v_ks` are preallocated in `RastCtx`, `support_features` bit4 is set, and projection-path gradients for `viewmats`/`Ks` are returned only when this is True; merely setting `requires_grad` on `viewmats`/`Ks` does NOT enable those projection outputs. Note: the translation-component gradient of `camtoworlds` from the SH direction path (`sh_preprocess`) is always differentiable when the input requires grad and is NOT gated by `camera_grad_enable`. Fixed at initialization time; cannot be changed at runtime.
+  - `camera_grad_enable` (bool, optional): whether to enable camera pose (extrinsics / intrinsics) gradient outputs; default False. **Uniformly controls all camera pose gradient paths**: when True, A5 preallocates `v_viewmats`/`v_ks` in `RastCtx`, sets `support_features` bit4, and returns projection-path gradients for `viewmats`/`Ks`, while the SH direction path (`sh_preprocess`) also returns the translation-component gradient of `camtoworlds`; when False, neither path produces camera gradients (even if `requires_grad` is set on `camtoworlds`/`viewmats`/`Ks`). Fixed at initialization time; cannot be changed at runtime.
 - `camera_model` (str): Camera model, optional values: "pinhole", "ortho", "fisheye", default is "pinhole"
 
 **Return Values**:
@@ -72,7 +72,7 @@ render_colors, render_depth, info = rasterizer.rasterization(
 
 > **Usage limitation for the `alpha_max_enable`/`grad_abs_enable` densification signals: multi-image overlap is not supported.** When these two signals are enabled, the current implementation only supports "one forward → one backward → next image". Do not forward multiple images on the same `Rasterizer` and then run a single/combined backward (including gradient accumulation, multi-loss merging, or checkpoint recompute that keep multiple autograd graphs alive). The `alpha_max`/`grad_abs` signal buffers in `RastCtx` are reused across graphs; retaining `info`/signal outputs also pins autograd nodes and memory. For multi-image accumulation, each graph needs its own `RastCtx`/signal buffers (not provided yet), or process images one by one with forward→backward completed before the next image. When these two signals are disabled, this limitation does not involve these two buffers.
 
-> **Camera pose gradients (`camera_grad_enable`) usage:** `camera_grad_enable` only gates projection-backward camera-gradient outputs (`v_viewmats`/`v_ks` buffers and `support_features` bit4), and that projection path is supported on A5 (arch35) only. Enabling requires `splats["camera_grad_enable"]=True` and `requires_grad` on `camtoworlds`/`Ks` when calling `rasterization`. Pose gradients then flow back through differentiable `torch.inverse`. In addition, when `camtoworlds` requires grad, the SH direction path (`sh_preprocess`) always returns the translation-component gradient of `camtoworlds`, independent of `camera_grad_enable`, on all architectures (`Ks` still gets no gradient on this path). `v_viewmats`/`v_ks` are `RastCtx` preallocated buffers accumulated with `AtomicAdd` in backward and zeroed by `RastCtx` before each backward. Atlas A2/A3 does not write projection camera gradients (`v_viewmats`/`v_ks` stay 0), while the SH path translation gradient still flows back. The multi-image limitation is the same as above: run one image's forward→backward before the next.
+> **Camera pose gradients (`camera_grad_enable`) usage:** `camera_grad_enable` uniformly controls all camera pose gradients. When enabled, A5 (arch35) enables projection-backward camera-gradient outputs (`v_viewmats`/`v_ks` buffers and `support_features` bit4, with pose gradients flowing back through differentiable `torch.inverse`), and the SH direction path (`sh_preprocess`) returns the translation-component gradient of `camtoworlds` on all architectures. Enabling requires `splats["camera_grad_enable"]=True` and `requires_grad` on the camera inputs that need gradients. When disabled, neither path returns camera gradients, even if `requires_grad` is set. `v_viewmats`/`v_ks` are `RastCtx` preallocated buffers accumulated with `AtomicAdd` in backward and zeroed by `RastCtx` before each backward. Atlas A2/A3 does not support projection camera gradients (`v_viewmats`/`v_ks` stay 0); when enabled, only the SH path translation gradient of `camtoworlds` flows back (`Ks` gets no gradient on this path). The multi-image limitation is the same as above: run one image's forward→backward before the next.
 
 ---
 
@@ -94,7 +94,7 @@ render_colors, render_depth, info = rasterizer.rasterization(
 - `ks` (Tensor): Camera intrinsic matrix, shape (B, C, 3, 3)
 - `vi` (Tensor): Visibility weights, shape (B, C, N)
 - `sigma` (Tensor): Filtering scale, shape (1,)
-- `rast_ctx` (RastCtx, optional): Rasterization context; created automatically by default. On A5, projection-backward camera pose gradients require calling `prealloc_if_need` with `OutputConfig(camera_grad_enable=True)` first to preallocate `v_viewmats`/`v_ks`; backward then sets `support_features` bit4 (this gate only controls projection-backward camera-gradient outputs; setting `requires_grad` alone does NOT enable them, and it does not affect the SH path `camtoworlds` translation-gradient flow)
+- `rast_ctx` (RastCtx, optional): Rasterization context; created automatically by default. On A5, projection-backward camera pose gradients require calling `prealloc_if_need` with `OutputConfig(camera_grad_enable=True)` first to preallocate `v_viewmats`/`v_ks`; backward then sets `support_features` bit4 (this gate only controls projection-backward camera-gradient outputs; setting `requires_grad` alone does NOT enable them; the SH path `camtoworlds` translation-gradient flow is uniformly controlled by `splats["camera_grad_enable"]` in `rasterization`)
 - `width` (int): Image width
 - `height` (int): Image height
 - `eps` (float): Regularization term added to both diagonal entries of the projected 2D covariance matrix, default 0.3; this is not a minimum Gaussian radius culling threshold
@@ -116,7 +116,7 @@ render_colors, render_depth, info = rasterizer.rasterization(
 - `proj_filter` (Tensor): Projection visibility filter, shape (B, C, ceil(N/8)) on A2/A3
 - `vi_culling` (Tensor): Visibility values after filtering, shape (B, C, N)
 
-> **Projection camera pose gradients**: only when `rast_ctx` has preallocated `v_viewmats`/`v_ks` via `OutputConfig(camera_grad_enable=True)` does projection backward return gradients for `viewmats`/`ks` (`support_features` bit4). This switch only controls projection-backward outputs; setting `requires_grad` on the inputs alone does NOT enable them. It does not affect the SH direction path: when `camtoworlds` requires grad, `sh_preprocess` always returns its translation-component gradient on all architectures. Projection camera gradients are supported on A5 (arch35) only.
+> **Projection camera pose gradients**: only when `rast_ctx` has preallocated `v_viewmats`/`v_ks` via `OutputConfig(camera_grad_enable=True)` does projection backward return gradients for `viewmats`/`ks` (`support_features` bit4). This switch only controls projection-backward outputs; setting `requires_grad` on the inputs alone does NOT enable them. The SH direction path `sh_preprocess` translation gradient of `camtoworlds` is uniformly controlled by `splats["camera_grad_enable"]` in `rasterization` (available on all architectures; no gradient is returned when disabled). Projection camera gradients are supported on A5 (arch35) only.
 
 **Example**:
 
@@ -425,7 +425,41 @@ loss.backward()
 
 ---
 
-### 11. quat_to_rotmat
+### 11. densify_split (A5)
+
+**Function**: Fused operator for the Adaptive Density Control (ADC) stage of 3D Gaussian Splatting. Based on `clone_mask` / `split_mask`, it performs mask compaction, clone duplication, ordinary/long-axis split child geometry computation, and attribute scattering in a single launch.
+
+**Location**: `gauss_splat.gsplat_c.densify_split` (registered only in A5/arch35 builds; not available on A2/A3)
+
+**Parameters**:
+
+- `means` (Tensor): Parent Gaussian means, shape `(3, N)`, float32
+- `quats` (Tensor): Parent Gaussian quaternions, shape `(4, N)`, float32, normalized inside the kernel
+- `raw_scales` (Tensor): Raw log scales, shape `(3, N)`, float32, copied directly for clones
+- `raw_opacity` (Tensor): Raw opacity logits, shape `(N, 1)`, float32, output as `oo` for clones
+- `scales` (Tensor): Activated scales `exp(raw_scales)`, shape `(3, N)`, float32
+- `opacity` (Tensor): Base opacity of split children, shape `(N, 1)`, float32; ordinary split outputs it unchanged, long-axis split outputs `0.6 * opacity`
+- `dc` (Tensor): Degree-0 features, shape `(kdc, 3, N)`, float32; pass an empty-shape tensor view when `kdc=0`
+- `sh` (Tensor): Higher-order spherical harmonics features, shape `(ksh, 3, N)`, float32
+- `features_do` (Tensor): Trainable features, shape `(kdo, 1, N)`, float32
+- `ro` (Tensor): Read-only features, shape `(kro, 1, N)`, float32
+- `clone_mask` (Tensor): Clone mask, shape `(N)`, uint8
+- `split_mask` (Tensor): Split mask, shape `(N)`, uint8; should be mutually exclusive with `clone_mask`
+- `noise` (Tensor): Standard normal noise, shape `(3, 2 * splits)` for ordinary split or `(3, 0)` for long-axis split, float32; column order is `dim * sampleCols + child * splits + rank`
+- `clones` (int): Number of clones, must equal the number of non-zero elements in `clone_mask`
+- `splits` (int): Number of split parents, must equal the number of non-zero elements in `split_mask`
+- `long_axis` (int): 0=ordinary split, 1=long-axis split
+- `edc` (int): EDC scale strategy switch for long-axis split, 0=disabled, 1=enabled
+
+**Return Values**:
+
+- `(om, oq, os, oo, odc, osh, odo, oro)` (tuple[Tensor]): Attributes of new Gaussians, with shapes `(3, M)`, `(4, M)`, `(3, M)`, `(M, 1)`, `(kdc, 3, M)`, `(ksh, 3, M)`, `(kdo, 1, M)`, `(kro, 1, M)`, where `M = clones + 2 * splits`; output order is the clone segment, split child0 segment, and split child1 segment, with ascending source indices within each segment
+
+**Notes**: Inputs and outputs are contiguous tensors in channel-first layout; `n/m/k*/sampleCols/blocks` are derived from tensor shapes by the binding. Training-side `split()` / `duplicate()` integration is the caller's responsibility; see [aclnnDensifySplit](kernels/aclnnDensifySplit_en.md) for full constraints, attributes, and call examples.
+
+---
+
+### 12. quat_to_rotmat
 
 **Function**: Converts quaternions into 3×3 rotation matrices (A5 / arch35 only), with autograd support. Uses the channel-first layout with `quat` channels ordered as wxyz; degenerate inputs (`norm_sq < 1e-7`) produce the identity matrix in forward and all zeros in backward.
 

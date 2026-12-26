@@ -41,7 +41,7 @@
   - `bg_color` (Tensor/tuple/list, optional): A5 `clip_lastids` 专用背景色 RGB，形状 (3,)；None 表示关闭；传入即启用背景色；Tensor 可设置 `requires_grad`。
   - `alpha_max_enable` (bool, optional): A5 `clip_lastids` 下是否预分配并输出 Per-Gaussian 最大 `α·T` 稠密化信号，默认 False。该开关在初始化时确定，运行期不支持切换。
   - `grad_abs_enable` (bool, optional): A5 `clip_lastids` 下是否预分配并输出绝对值梯度稠密化信号，默认 False。该开关在初始化时确定，运行期不支持切换。
-  - `camera_grad_enable` (bool, optional): A5 下是否启用投影反向的相机位姿（视图矩阵/内参）梯度输出，默认 False。**仅控制投影反向门控**：仅当为 True 时才在 `RastCtx` 预分配 `v_viewmats`/`v_ks`、置 `support_features` bit4 并返回投影路径的 `viewmats`/`Ks` 梯度；仅对 `viewmats`/`Ks` 设 `requires_grad` 不会启用该投影梯度输出。注意：`camtoworlds` 的平移分量梯度由 SH 方向路径（`sh_preprocess`）独立回传，输入设置 `requires_grad` 时始终可微，不受 `camera_grad_enable` 门控。该开关在初始化时确定，运行期不支持切换。
+  - `camera_grad_enable` (bool, optional): 是否启用相机位姿（外参/内参）梯度输出，默认 False。**统一控制所有相机位姿梯度路径**：为 True 时，A5 下在 `RastCtx` 预分配 `v_viewmats`/`v_ks`、置 `support_features` bit4 并返回投影路径的 `viewmats`/`Ks` 梯度，同时 SH 方向路径（`sh_preprocess`）回传 `camtoworlds` 的平移分量梯度；为 False 时两条路径均不产生相机梯度（即使对 `camtoworlds`/`viewmats`/`Ks` 设置 `requires_grad` 也不会回传）。该开关在初始化时确定，运行期不支持切换。
 - `camera_model` (str): 相机模型，可选值: "pinhole", "ortho", "fisheye"，默认为"pinhole"
 
 **返回值**:
@@ -72,7 +72,7 @@ render_colors, render_depth, info = rasterizer.rasterization(
 
 > **`alpha_max_enable`/`grad_abs_enable` 稠密化信号的使用限制：不支持多图 overlap。** 开启这两个信号时，当前实现只支持“一次 forward → 一次 backward → 再处理下一张图”的顺序调用。不要在同一个 `Rasterizer` 上先 forward 多张图、再统一 backward（包括梯度累积、多 loss 合并、checkpoint 重算等会让多个计算图同时存活的场景）。`RastCtx` 中的 `alpha_max`、`grad_abs` 的 buffer 会跨图复用，长期保留 `info`/输出还会拖住 autograd 节点和显存。若业务需要多图累积，需要为每个 graph 提供独立的 `RastCtx`/信号 buffer（当前未提供），或改为逐图 forward→backward 完成后再处理下一张。未开启这两个信号时，本条限制不涉及这两个 buffer。
 
-> **相机位姿梯度（`camera_grad_enable`）使用说明：** `camera_grad_enable` 仅控制投影反向的相机梯度输出（`v_viewmats`/`v_ks` 缓冲与 `support_features` bit4），该投影路径仅 A5（arch35）支持；启用需满足：`splats["camera_grad_enable"]=True`、调用 `rasterization` 时 `camtoworlds`/`Ks` 设置 `requires_grad`。启用后位姿梯度经 `torch.inverse` 的可微求逆反向回传。另外，当 `camtoworlds` 设置 `requires_grad` 时，SH 方向路径（`sh_preprocess`）始终会回传 `camtoworlds` 的平移分量梯度，不受 `camera_grad_enable` 门控，所有架构均可用（该路径下 `Ks` 仍无梯度）。`v_viewmats`/`v_ks` 为 `RastCtx` 预分配缓冲，反向以 `AtomicAdd` 累加，每步反向前由 `RastCtx` 自动清零。Atlas A2/A3 不写出投影相机梯度（`v_viewmats`/`v_ks` 保持 0），但 SH 路径平移梯度仍可回传。多图限制与上面的稠密化信号相同：请按“一张图 forward→backward 完成后再处理下一张”。
+> **相机位姿梯度（`camera_grad_enable`）使用说明：** `camera_grad_enable` 统一控制所有相机位姿梯度。开启时：A5（arch35）下启用投影反向的相机梯度输出（`v_viewmats`/`v_ks` 缓冲与 `support_features` bit4，位姿梯度经 `torch.inverse` 的可微求逆反向回传），同时所有架构下启用 SH 方向路径（`sh_preprocess`）的 `camtoworlds` 平移分量梯度回传。启用需满足：`splats["camera_grad_enable"]=True`，且对需要梯度的相机输入设置 `requires_grad`。关闭时上述两条路径均不返回相机梯度，即使设置 `requires_grad` 也不会回传。`v_viewmats`/`v_ks` 为 `RastCtx` 预分配缓冲，反向以 `AtomicAdd` 累加，每步反向前由 `RastCtx` 自动清零。Atlas A2/A3 不支持投影相机梯度（`v_viewmats`/`v_ks` 保持 0），开启后仅 SH 路径的 `camtoworlds` 平移梯度可回传（该路径下 `Ks` 无梯度）。多图限制与上面的稠密化信号相同：请按“一张图 forward→backward 完成后再处理下一张”。
 
 ---
 
@@ -94,7 +94,7 @@ render_colors, render_depth, info = rasterizer.rasterization(
 - `ks` (Tensor): 相机内参矩阵，形状 (B, C, 3, 3)
 - `vi` (Tensor): 可见性权重，形状 (B, C, N)
 - `sigma` (Tensor): 过滤尺度，形状 (1,)
-- `rast_ctx` (RastCtx, optional): 光栅化上下文，默认自动创建。A5 下如需投影反向的相机位姿梯度，需先以 `OutputConfig(camera_grad_enable=True)` 调用 `prealloc_if_need` 预分配 `v_viewmats`/`v_ks`；反向据此置 `support_features` bit4（该门控仅控制投影反向的相机梯度输出，仅设 `requires_grad` 不会启用；不影响 SH 路径 `camtoworlds` 平移梯度的回传）
+- `rast_ctx` (RastCtx, optional): 光栅化上下文，默认自动创建。A5 下如需投影反向的相机位姿梯度，需先以 `OutputConfig(camera_grad_enable=True)` 调用 `prealloc_if_need` 预分配 `v_viewmats`/`v_ks`；反向据此置 `support_features` bit4（该门控仅控制投影反向的相机梯度输出，仅设 `requires_grad` 不会启用；SH 路径 `camtoworlds` 平移梯度的回传由 `rasterization` 的 `splats["camera_grad_enable"]` 统一控制）
 - `width` (int): 图像宽度
 - `height` (int): 图像高度
 - `eps` (float): 加到投影后2D协方差矩阵两个对角元素上的正则项，默认0.3；不是最小高斯半径筛选阈值
@@ -116,7 +116,7 @@ render_colors, render_depth, info = rasterizer.rasterization(
 - `proj_filter` (Tensor): 投影可见性过滤结果；A2/A3 上形状为 (B, C, ceil(N/8))
 - `vi_culling` (Tensor): 过滤后的可见性，形状 (B, C, N)
 
-> **投影相机位姿梯度**：仅当 `rast_ctx` 以 `OutputConfig(camera_grad_enable=True)` 预分配了 `v_viewmats`/`v_ks` 时，投影反向才会返回 `viewmats`/`ks` 的梯度（`support_features` bit4）；该开关仅控制投影反向输出，仅对输入设 `requires_grad` 不会自动启用。该门控不影响 SH 方向路径：当 `camtoworlds` 设置 `requires_grad` 时，`sh_preprocess` 始终可回传其平移分量梯度（所有架构可用）。仅 A5（arch35）支持投影相机梯度。
+> **投影相机位姿梯度**：仅当 `rast_ctx` 以 `OutputConfig(camera_grad_enable=True)` 预分配了 `v_viewmats`/`v_ks` 时，投影反向才会返回 `viewmats`/`ks` 的梯度（`support_features` bit4）；该开关仅控制投影反向输出，仅对输入设 `requires_grad` 不会自动启用。SH 方向路径 `sh_preprocess` 的 `camtoworlds` 平移梯度由 `rasterization` 的 `splats["camera_grad_enable"]` 统一控制（所有架构可用，关闭时不再回传）。仅 A5（arch35）支持投影相机梯度。
 
 **示例**:
 
@@ -423,7 +423,41 @@ loss.backward()
 
 ---
 
-### 11. quat_to_rotmat
+### 11. densify_split（A5）
+
+**功能**: 3D Gaussian Splatting 自适应密度控制（ADC）融合算子。按 `clone_mask` / `split_mask` 一次完成 mask 统计与压缩、clone 复制、普通/长轴 split 子代几何计算及属性散布。
+
+**位置**: `gauss_splat.gsplat_c.densify_split`（仅 A5/arch35 构建注册，A2/A3 不提供）
+
+**参数**:
+
+- `means` (Tensor): 父高斯均值，形状 `(3, N)`，float32
+- `quats` (Tensor): 父高斯四元数，形状 `(4, N)`，float32，kernel 内部归一化
+- `raw_scales` (Tensor): 原始 log 尺度，形状 `(3, N)`，float32，clone 直拷
+- `raw_opacity` (Tensor): 原始 opacity logit，形状 `(N, 1)`，float32，clone 的 `oo` 输出该值
+- `scales` (Tensor): 激活后的尺度 `exp(raw_scales)`，形状 `(3, N)`，float32
+- `opacity` (Tensor): split 子代 opacity 基数，形状 `(N, 1)`，float32；普通 split 原样输出，长轴 split 输出 `0.6 * opacity`
+- `dc` (Tensor): 0 阶特征，形状 `(kdc, 3, N)`，float32；`kdc=0` 时传空形状张量视图
+- `sh` (Tensor): 高阶球谐特征，形状 `(ksh, 3, N)`，float32
+- `features_do` (Tensor): 待优化特征，形状 `(kdo, 1, N)`，float32
+- `ro` (Tensor): 只读特征，形状 `(kro, 1, N)`，float32
+- `clone_mask` (Tensor): clone 掩码，形状 `(N)`，uint8
+- `split_mask` (Tensor): split 掩码，形状 `(N)`，uint8，建议与 `clone_mask` 互斥
+- `noise` (Tensor): 标准正态噪声，形状 `(3, 2 * splits)`（普通 split）或 `(3, 0)`（长轴 split），float32；列序为 `dim * sampleCols + child * splits + rank`
+- `clones` (int): clone 个数，需与 `clone_mask` 非零元素数一致
+- `splits` (int): split 父代个数，需与 `split_mask` 非零元素数一致
+- `long_axis` (int): 0=普通 split，1=长轴 split
+- `edc` (int): 长轴 split 的 EDC 尺度策略开关，0=关闭，1=开启
+
+**返回值**:
+
+- `(om, oq, os, oo, odc, osh, odo, oro)` (tuple[Tensor]): 新增高斯属性，形状依次为 `(3, M)`、`(4, M)`、`(3, M)`、`(M, 1)`、`(kdc, 3, M)`、`(ksh, 3, M)`、`(kdo, 1, M)`、`(kro, 1, M)`，其中 `M = clones + 2 * splits`；输出顺序为 clone 段 → split child0 段 → split child1 段，段内按源索引升序
+
+**说明**: 输入/输出均为 channel-first 布局的连续张量；`n/m/k*/sampleCols/blocks` 由绑定从张量 shape 推导。训练侧 `split()` / `duplicate()` 适配由调用方实现；完整参数约束、属性与调用示例见 [aclnnDensifySplit](kernels/aclnnDensifySplit.md)。
+
+---
+
+### 12. quat_to_rotmat
 
 **功能**: 将四元数转换为 3×3 旋转矩阵（仅 A5 / arch35 支持），支持自动求导。采用 channel-first 布局，`quat` 通道顺序为 wxyz；退化输入（`norm_sq < 1e-7`）正向输出单位矩阵、反向输出全 0。
 

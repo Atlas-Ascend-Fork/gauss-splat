@@ -871,6 +871,14 @@ __aicore__ inline void SphericalHarmonicsBwd::Init(GM_ADDR dirs, GM_ADDR coeffs,
     vDirsGm_.SetGlobalBuffer((__gm__ float *)vDirs);
     vCoeffsGm_.SetGlobalBuffer((__gm__ float *)vCoeffs);
 
+    // Empirical streaming threshold for the combined coefficient input and output.
+    // Smaller tensors can benefit from cache residency across invocations.
+    constexpr int64_t CACHE_LIMIT_BYTES = 132 * 1024 * 1024;
+    if (degree_ >= DEGREE_ONE && B_ * N_ * K_ * channelNum_ * (2 * FLOAT_SIZE) > CACHE_LIMIT_BYTES) {
+        coeffsGm_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        vCoeffsGm_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    }
+
     // dirs and accumulated v_dirs are shared by every logical channel.
     // Channel-private input/output queues use two buffers when C > 1 so MTE2,
     // Vector and MTE3 can work on adjacent channels concurrently. C == 1 uses
@@ -931,6 +939,7 @@ __aicore__ inline void SphericalHarmonicsBwd::Init(GM_ADDR dirs, GM_ADDR coeffs,
 // add 3 + 4 rows.
 __aicore__ inline uint32_t PipelineUbGap(int64_t ubStrideElems, int64_t element)
 {
+    // DataCopyPad 自动将 UB 行长补齐到 32 字节，这里只计算到下一行还需跳过的 32 字节块数。
     return static_cast<uint32_t>((ubStrideElems - element) / INT32_ONE_BLOCK_NUM);
 }
 
@@ -983,11 +992,12 @@ __aicore__ inline void SphericalHarmonicsBwd::CopyInChannel(
     int64_t vColorsOffset = batchIndex * channelNum_ * N_ + channelIndex * N_ + taskOffset;
     DataCopyPad(vColorsLocal, vColorsGm_[vColorsOffset], copyParams, padParams);
 
-    for (int64_t coeffIndex = 0; coeffIndex < K_; ++coeffIndex) {
-        int64_t gmOffset = batchIndex * K_ * channelNum_ * N_ +
-                            (coeffIndex * channelNum_ + channelIndex) * N_ + taskOffset;
-        DataCopyPad(coeffsLocal[coeffIndex * rowStride], coeffsGm_[gmOffset], copyParams, padParams);
-    }
+    // GM 中同一通道的相邻系数行首相距 C*N 个 float，每行搬完 element 个后跳过剩余字节。
+    int64_t gmOffset = (batchIndex * K_ * channelNum_ + channelIndex) * N_ + taskOffset;
+    copyParams.blockCount = static_cast<uint16_t>(K_);
+    copyParams.srcStride = (channelNum_ * N_ - element) * FLOAT_SIZE;
+    copyParams.dstStride = PipelineUbGap(rowStride, element);
+    DataCopyPad(coeffsLocal, coeffsGm_[gmOffset], copyParams, padParams);
     coeffsQue_.EnQue(coeffsLocal);
     vColorsQue_.EnQue(vColorsLocal);
 }
@@ -1001,11 +1011,12 @@ __aicore__ inline void SphericalHarmonicsBwd::CopyOutVCoeffsChannel(
     int64_t taskOffset = perLoopN_ * loopIndex + perCoreN_ * blockIdx_;
     DataCopyExtParams copyParams{1, len, 0, 0, 0};
 
-    for (int64_t coeffIndex = 0; coeffIndex < K_; ++coeffIndex) {
-        int64_t gmOffset = batchIndex * K_ * channelNum_ * N_ +
-                            (coeffIndex * channelNum_ + channelIndex) * N_ + taskOffset;
-        DataCopyPad(vCoeffsGm_[gmOffset], vCoeffsLocal[coeffIndex * rowStride], copyParams);
-    }
+    // 写回时按相同的行距反向搬运，源 UB 的间隔按 32 字节块计，目标 GM 的间隔按字节计。
+    int64_t gmOffset = (batchIndex * K_ * channelNum_ + channelIndex) * N_ + taskOffset;
+    copyParams.blockCount = static_cast<uint16_t>(K_);
+    copyParams.dstStride = (channelNum_ * N_ - element) * FLOAT_SIZE;
+    copyParams.srcStride = PipelineUbGap(rowStride, element);
+    DataCopyPad(vCoeffsGm_[gmOffset], vCoeffsLocal, copyParams);
     vCoeffsQue_.FreeTensor(vCoeffsLocal);
 }
 

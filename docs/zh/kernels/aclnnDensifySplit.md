@@ -11,9 +11,9 @@
 | Atlas A2 训练系列产品/Atlas A2 推理系列产品 | × |
 | Atlas 200I/500 A2 推理系列产品 | × |
 
-> 仅提供 arch35（A5）实现；A2/A3 不注册 `aclnnDensifySplit`。本 PR 只交付算子与 C++ 注册/绑定，
-> 不包含训练侧 `split()` / `duplicate()` 适配。kernel 入口使用 `KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2)`，
-> 因为跨核计数归约依赖 `ALLVEC_READY/ALLVEC_WAIT`，该同步在 `KERNEL_TYPE_AIV_ONLY` 下不可用。
+> 仅提供 arch35（A5）实现；A2/A3 不注册 `aclnnDensifySplit`。本仓库提供算子实现与 C++ 注册/绑定，
+> 训练侧 `split()` / `duplicate()` 适配由调用方实现。kernel 入口使用 `KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY)`，
+> 跨核计数归约使用 `SyncAll<true>()`（host 设置 `BATCH_MODE_SCHEDULE`），跨核读取前通过 `asc_dcci_single` 失效 SIMT DCache。
 
 ## 功能说明
 
@@ -158,14 +158,14 @@ C++ 绑定会在进入 aclnn 前完成 NPU/FP32/形状/计数校验；不合法�
 - `noise` 列序为 `dim * sampleCols + child * splits + rank`，其中 `dim∈[0,3)`、`child∈{0,1}`，
   `rank` 为该 split 父代在 split 稳定序列中的 0 基序号。普通 split 需由调用方按标准正态生成。
 - 长轴 split / EDC 由调用方通过 `longAxis` / `edc` 显式传入；`revised_opacity` 不属于本算子参数。
-- kernel 使用跨核集合通信（`ALLVEC_READY/ALLVEC_WAIT`），必须以 mix 模式运行且 `blocks>0`。
+- kernel 使用跨核集合通信（`SyncAll<true>()`），host 设置 `BATCH_MODE_SCHEDULE`，且 `blocks>0`；`blockDim` 取 `min(AIV 核数, blocks)`，SIMT 写 `counts`/`bases` 后使用 `asc_threadfence()`，跨核读取前用专用 1 线程 SIMT VF 执行 `asc_dcci_single` 失效本核 DCache。
 - UB 预算：`2*(17+10)*896*4 + 2*2*896*4 = 203 KiB`；host tiling 申请 216 KiB。
 - SIMT VF 线程数按阶段配置：`stage_masks`/`load_mask_geometry` 512、`scatter_mask_attributes` 1024、
   `publish_counts`/`prefix_block_counts` 128；循环按 `GetThreadNum` 自适应，数学结果与线程数无关。
 
 ## 调用示例
 
-低层调用见 `gauss_splat/csrc/DensifySplit.cpp`；训练侧 `split()` / `duplicate()` 适配不在本 PR 范围。
+低层调用见 `gauss_splat/csrc/DensifySplit.cpp`；训练侧 `split()` / `duplicate()` 适配由调用方实现。
 
 普通 split（`longAxis=0`）：
 
@@ -200,10 +200,3 @@ Python 绑定内部从张量 shape 推导 `n/m/k*/sampleCols`，调用方不再�
 直接作为 split 基数，算子不做 sigmoid/logit。若传入 `raw_opacity`，输出 `oo` 的 split 段为
 `0.6 * raw_opacity`；若传入 `sigmoid(raw_opacity)`，则输出为对应的激活值。
 
-## 变更记录
-
-| 版本 | 变更 |
-| :--- | :--- |
-| 1.0.0 | 由 easyasc-3dgs `kernels/a5/gaussian/densify_split.py` / `densify_compact.py` 生成 AscendC 实现；仅 arch35。 |
-| 1.1.0 | 算子更名为 `aclnnDensifySplit`；SIMT 线程按阶段配置；补充入参校验。 |
-| 1.2.0 | counts/bases 分离且 bases 128B 对齐；clone-only 跳过几何 VF；`densify_split` 绑定仅在 A5 构建注册。 |

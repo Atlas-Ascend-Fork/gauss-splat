@@ -9,10 +9,11 @@
  */
 
 #pragma once
+#include "simt_api/device_functions.h"
 
 __simt_vf__ __launch_bounds__(512) inline void load_mask_geometry(__gm__ float *means, __gm__ float *quats,
                                                                   __gm__ float *scales, __gm__ float *opacity,
-                                                                  __gm__ float *noise, __gm__ uint8_t *split_mask,
+                                                                  __gm__ float *noise, __ubuf__ int *flags,
                                                                   __gm__ int *bases, __ubuf__ int *ranks,
                                                                   __ubuf__ float *tile, int start, int count, int n,
                                                                   int splits, int block, int blocks, int long_axis)
@@ -28,7 +29,7 @@ __simt_vf__ __launch_bounds__(512) inline void load_mask_geometry(__gm__ float *
         tile[9 * 896 + lane] = 1.0f;
         if (lane < count) {
             int source = start + lane;
-            if (split_mask[source]) {
+            if (flags[896 + lane]) {
                 int rank = (bases[blocks + block] + ranks[896 + lane]) - 1;
                 for (int axis = 0; axis < 3; axis++) {
                     tile[axis * 896 + lane] = means[axis * n + source];

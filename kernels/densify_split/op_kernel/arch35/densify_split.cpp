@@ -10,7 +10,6 @@
 
 #include "kernel_operator.h"
 #include "densify_split_utils.h"
-#include "densify_split_cube.h"
 #include "densify_split_vec.h"
 
 
@@ -21,7 +20,7 @@ extern "C" __global__ __aicore__ void densify_split(GM_ADDR means, GM_ADDR quats
                                                     GM_ADDR os, GM_ADDR oo, GM_ADDR odc, GM_ADDR osh, GM_ADDR odo,
                                                     GM_ADDR oro, GM_ADDR workspace, GM_ADDR tiling)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     AscendC::SetSysWorkspaceForce(workspace);
     GET_TILING_DATA(tiling_data, tiling);
     PipeBarrier<PIPE_ALL>();
@@ -41,14 +40,7 @@ extern "C" __global__ __aicore__ void densify_split(GM_ADDR means, GM_ADDR quats
     int long_axis = tiling_data.long_axis;
     int edc = tiling_data.edc;
     int sample_cols = tiling_data.sample_cols;
-    if ASCEND_IS_AIC {
-        densify_split_cube(means, quats, raw_scales, raw_opacity, scales, opacity, dc, sh, features_do, ro, clone_mask,
-                           split_mask, noise, om, oq, os, oo, odc, osh, odo, oro, workspace, n, m, clones, splits, kdc,
-                           ksh, kdo, kro, fdc, fsh, fdo, fro, blocks, long_axis, edc, sample_cols);
-    }
-    if ASCEND_IS_AIV {
-        densify_split_vec(means, quats, raw_scales, raw_opacity, scales, opacity, dc, sh, features_do, ro, clone_mask,
-                          split_mask, noise, om, oq, os, oo, odc, osh, odo, oro, workspace, n, m, clones, splits, kdc,
-                          ksh, kdo, kro, fdc, fsh, fdo, fro, blocks, long_axis, edc, sample_cols);
-    }
+    densify_split_vec(means, quats, raw_scales, raw_opacity, scales, opacity, dc, sh, features_do, ro, clone_mask,
+                      split_mask, noise, om, oq, os, oo, odc, osh, odo, oro, workspace, n, m, clones, splits, kdc, ksh,
+                      kdo, kro, fdc, fsh, fdo, fro, blocks, long_axis, edc, sample_cols);
 }

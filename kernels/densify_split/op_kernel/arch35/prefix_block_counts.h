@@ -9,6 +9,8 @@
  */
 
 #pragma once
+#include "simt_api/device_functions.h"
+#include "simt_api/device_sync_functions.h"
 
 __simt_vf__ __launch_bounds__(128) inline void prefix_block_counts(__gm__ int *counts, __gm__ int *bases, int blocks)
 {
@@ -22,4 +24,5 @@ __simt_vf__ __launch_bounds__(128) inline void prefix_block_counts(__gm__ int *c
             }
         }
     }
+    asc_threadfence();
 }

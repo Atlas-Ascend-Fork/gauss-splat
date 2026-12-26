@@ -104,6 +104,10 @@ python train.py --data_dir /path/to/newplant9 --data_factor 1 \
 - 仅在 `--densify` 开启时生效。
 - `max_n_gaussian > 0`：覆盖 `strategy.cap_max`；`max_n_gaussian <= 0`（默认）：沿用 Strategy 默认值（A5为6,000,000 / A2/A3为3,000,000）。
 
+### A5 稠密化融合算子（DensifySplit）
+
+A5（arch35）构建提供底层算子 `gauss_splat.gsplat_c.densify_split`（`aclnnDensifySplit`），可基于 clone/split 掩码一次完成 clone 复制、普通/长轴 split 子代几何计算与属性散布。当前训练样例的 densify Strategy 仍使用 torch 路径，未自动切换到该算子；直接调用方式与参数说明见 [aclnnDensifySplit](../docs/zh/kernels/aclnnDensifySplit.md)。
+
 ### 高斯球 DFX 日志说明
 
 ```text

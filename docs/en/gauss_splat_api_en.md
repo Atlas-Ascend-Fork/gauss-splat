@@ -425,6 +425,40 @@ loss.backward()
 
 ---
 
+### 11. densify_split (A5)
+
+**Function**: Fused operator for the Adaptive Density Control (ADC) stage of 3D Gaussian Splatting. Based on `clone_mask` / `split_mask`, it performs mask compaction, clone duplication, ordinary/long-axis split child geometry computation, and attribute scattering in a single launch.
+
+**Location**: `gauss_splat.gsplat_c.densify_split` (registered only in A5/arch35 builds; not available on A2/A3)
+
+**Parameters**:
+
+- `means` (Tensor): Parent Gaussian means, shape `(3, N)`, float32
+- `quats` (Tensor): Parent Gaussian quaternions, shape `(4, N)`, float32, normalized inside the kernel
+- `raw_scales` (Tensor): Raw log scales, shape `(3, N)`, float32, copied directly for clones
+- `raw_opacity` (Tensor): Raw opacity logits, shape `(N, 1)`, float32, output as `oo` for clones
+- `scales` (Tensor): Activated scales `exp(raw_scales)`, shape `(3, N)`, float32
+- `opacity` (Tensor): Base opacity of split children, shape `(N, 1)`, float32; ordinary split outputs it unchanged, long-axis split outputs `0.6 * opacity`
+- `dc` (Tensor): Degree-0 features, shape `(kdc, 3, N)`, float32; pass an empty-shape tensor view when `kdc=0`
+- `sh` (Tensor): Higher-order spherical harmonics features, shape `(ksh, 3, N)`, float32
+- `features_do` (Tensor): Trainable features, shape `(kdo, 1, N)`, float32
+- `ro` (Tensor): Read-only features, shape `(kro, 1, N)`, float32
+- `clone_mask` (Tensor): Clone mask, shape `(N)`, uint8
+- `split_mask` (Tensor): Split mask, shape `(N)`, uint8; should be mutually exclusive with `clone_mask`
+- `noise` (Tensor): Standard normal noise, shape `(3, 2 * splits)` for ordinary split or `(3, 0)` for long-axis split, float32; column order is `dim * sampleCols + child * splits + rank`
+- `clones` (int): Number of clones, must equal the number of non-zero elements in `clone_mask`
+- `splits` (int): Number of split parents, must equal the number of non-zero elements in `split_mask`
+- `long_axis` (int): 0=ordinary split, 1=long-axis split
+- `edc` (int): EDC scale strategy switch for long-axis split, 0=disabled, 1=enabled
+
+**Return Values**:
+
+- `(om, oq, os, oo, odc, osh, odo, oro)` (tuple[Tensor]): Attributes of new Gaussians, with shapes `(3, M)`, `(4, M)`, `(3, M)`, `(M, 1)`, `(kdc, 3, M)`, `(ksh, 3, M)`, `(kdo, 1, M)`, `(kro, 1, M)`, where `M = clones + 2 * splits`; output order is the clone segment, split child0 segment, and split child1 segment, with ascending source indices within each segment
+
+**Notes**: Inputs and outputs are contiguous tensors in channel-first layout; `n/m/k*/sampleCols/blocks` are derived from tensor shapes by the binding. Training-side `split()` / `duplicate()` integration is the caller's responsibility; see [aclnnDensifySplit](kernels/aclnnDensifySplit_en.md) for full constraints, attributes, and call examples.
+
+---
+
 ## Data Type Description
 
 ### Tensor Device Requirements

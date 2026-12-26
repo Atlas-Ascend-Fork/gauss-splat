@@ -423,6 +423,40 @@ loss.backward()
 
 ---
 
+### 11. densify_split（A5）
+
+**功能**: 3D Gaussian Splatting 自适应密度控制（ADC）融合算子。按 `clone_mask` / `split_mask` 一次完成 mask 统计与压缩、clone 复制、普通/长轴 split 子代几何计算及属性散布。
+
+**位置**: `gauss_splat.gsplat_c.densify_split`（仅 A5/arch35 构建注册，A2/A3 不提供）
+
+**参数**:
+
+- `means` (Tensor): 父高斯均值，形状 `(3, N)`，float32
+- `quats` (Tensor): 父高斯四元数，形状 `(4, N)`，float32，kernel 内部归一化
+- `raw_scales` (Tensor): 原始 log 尺度，形状 `(3, N)`，float32，clone 直拷
+- `raw_opacity` (Tensor): 原始 opacity logit，形状 `(N, 1)`，float32，clone 的 `oo` 输出该值
+- `scales` (Tensor): 激活后的尺度 `exp(raw_scales)`，形状 `(3, N)`，float32
+- `opacity` (Tensor): split 子代 opacity 基数，形状 `(N, 1)`，float32；普通 split 原样输出，长轴 split 输出 `0.6 * opacity`
+- `dc` (Tensor): 0 阶特征，形状 `(kdc, 3, N)`，float32；`kdc=0` 时传空形状张量视图
+- `sh` (Tensor): 高阶球谐特征，形状 `(ksh, 3, N)`，float32
+- `features_do` (Tensor): 待优化特征，形状 `(kdo, 1, N)`，float32
+- `ro` (Tensor): 只读特征，形状 `(kro, 1, N)`，float32
+- `clone_mask` (Tensor): clone 掩码，形状 `(N)`，uint8
+- `split_mask` (Tensor): split 掩码，形状 `(N)`，uint8，建议与 `clone_mask` 互斥
+- `noise` (Tensor): 标准正态噪声，形状 `(3, 2 * splits)`（普通 split）或 `(3, 0)`（长轴 split），float32；列序为 `dim * sampleCols + child * splits + rank`
+- `clones` (int): clone 个数，需与 `clone_mask` 非零元素数一致
+- `splits` (int): split 父代个数，需与 `split_mask` 非零元素数一致
+- `long_axis` (int): 0=普通 split，1=长轴 split
+- `edc` (int): 长轴 split 的 EDC 尺度策略开关，0=关闭，1=开启
+
+**返回值**:
+
+- `(om, oq, os, oo, odc, osh, odo, oro)` (tuple[Tensor]): 新增高斯属性，形状依次为 `(3, M)`、`(4, M)`、`(3, M)`、`(M, 1)`、`(kdc, 3, M)`、`(ksh, 3, M)`、`(kdo, 1, M)`、`(kro, 1, M)`，其中 `M = clones + 2 * splits`；输出顺序为 clone 段 → split child0 段 → split child1 段，段内按源索引升序
+
+**说明**: 输入/输出均为 channel-first 布局的连续张量；`n/m/k*/sampleCols/blocks` 由绑定从张量 shape 推导。训练侧 `split()` / `duplicate()` 适配由调用方实现；完整参数约束、属性与调用示例见 [aclnnDensifySplit](kernels/aclnnDensifySplit.md)。
+
+---
+
 ## 数据类型说明
 
 ### 张量设备要求

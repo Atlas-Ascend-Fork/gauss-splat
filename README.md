@@ -4,6 +4,7 @@
 
 ## 🔥Latest News
 
+- [2026/12] 新增 A5（Ascend 950）稠密化融合算子 `aclnnDensifySplit`，一次完成 clone/split mask 压缩、子代几何计算与属性散布。
 - [2026/10] 新增Ascend 950PR/Ascend 950DT产品支持，新增SIMT渲染、FusedSSIM等算子。
 - [2026/07] gauss-splat项目首次上线，开源算子支持Atlas A2/A3系列产品。
 - [2026/07] 支持3D Gaussian Splatting核心算子，包括球谐函数、协方差计算、投影、排序、筛选等。
@@ -191,6 +192,7 @@ print(f"渲染深度形状: {render_depths.shape}")  # (1, 1080, 1920, 1)
 |  14  | FusedSsimBackward                  | `gauss_splat.gsplat_c.fused_ssim_backward`                    | A2/A3/A5 | [API文档](docs/zh/kernels/aclnnFusedSsimBackward.md)                  |
 |  15  | ColorExposureFwd                  | `gauss_splat.gsplat_c.color_exposure_fwd`                    | A5  | [API文档](docs/zh/kernels/aclnnColorExposureFwd.md)                  |
 |  16  | ColorExposureBwd                  | `gauss_splat.gsplat_c.color_exposure_bwd`                    | A5  | [API文档](docs/zh/kernels/aclnnColorExposureBwd.md)                  |
+|  17  | DensifySplit                       | `gauss_splat.gsplat_c.densify_split`                          |    A5     | [API文档](docs/zh/kernels/aclnnDensifySplit.md)                       |
 
 **注意**：直接调用底层算子需要手动处理shape变换和内存管理，推荐使用高层Python API。
 
@@ -228,6 +230,7 @@ gauss-splat/
 │   └── flash_gaussian_build_mask/
 │   └── color_exposure_fwd/
 │   └── color_exposure_bwd/
+│   └── densify_split/
 ├── docs/                   # 文档目录
 │   ├── zh/kernels/         # 中文ACLNN算子API文档
 │   └── en/kernels/         # 英文ACLNN算子API文档
@@ -274,7 +277,7 @@ python -B -m unittest discover -s "$REPO/tests/host" -p 'test_*.py' -v
 
 `tests/ops/` 中的用例也可单独运行，例如 `python "$REPO/tests/ops/test_calc_render_fwd.py"`；该目录下的 `perf_benchmark_rasterization.py` 为性能测试脚本，不属于用例。
 
-`tests/ops/test_calc_render_bg_color.py` 与 `tests/ops/test_color_exposure.py` 为 A5 专属用例，会按 `gauss_splat.gsplat_c.use_arch35` 自动跳过；在 A2/A3 上显示为 skipped。
+`tests/ops/test_calc_render_bg_color.py` 与 `tests/ops/test_color_exposure.py` 为 A5 专属用例，会按 `gauss_splat.gsplat_c.use_arch35` 自动跳过；在 A2/A3 上显示为 skipped。`tests/ops/test_densify_split.py` 同样依赖 A5 绑定，需在 A5 构建与设备上运行（A2/A3 未注册 `densify_split` 绑定）。
 
 ### C++ 算子测试
 

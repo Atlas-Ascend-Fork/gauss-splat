@@ -436,9 +436,12 @@ class Dataset:
             K[0, 2] -= x
             K[1, 2] -= y
 
-        # 文件 mask 与鱼眼 ROI 掩码同时存在时取交集；否则用存在的那个。
+        # 文件掩码与有效成像区域取交集。开启物体监督时，ROI 本身不能替代缺失的标注。
         if file_mask is not None:
             mask = file_mask if mask is None else np.logical_and(file_mask, mask)
+        elif getattr(self.parser, "mask_dir", mask_paths is not None):
+            # 与 Parser 的目录真值判断一致。仅提供 mask_paths 的解析器以路径表表示启用。
+            mask = None
 
         data = {
             "K": torch.from_numpy(K).float(),

@@ -291,6 +291,34 @@ def test_complete_parser_fisheye_projection(tmp_path, size, off_center, distorti
     )
 
 
+def test_fisheye_roi_is_not_a_missing_object_mask(tmp_path):
+    from examples.datasets.colmap import Dataset, Parser
+
+    legacy, _ = _complete_colmap_binary_scene(
+        tmp_path, 5, (64, 64), (30.0, 30.0, 29.0, 30.0), (0.6, 0.2, 0.0, 0.0)
+    )
+    root = tmp_path / "colmap_scene"
+    masks = root / "masks"
+    masks.mkdir()
+    assert legacy.mask_dict[1].any() and not legacy.mask_dict[1].all()
+    empty = Parser(str(root), normalize=False, test_every=1, mask_dir="")
+    np.testing.assert_array_equal(Dataset(empty, split="val")[0]["mask"].numpy(), legacy.mask_dict[1])
+    paths_only = types.SimpleNamespace(**vars(empty))
+    del paths_only.mask_dir
+    assert "mask" not in Dataset(paths_only, split="val")[0]
+    del paths_only.mask_paths
+    assert "mask" in Dataset(paths_only, split="val")[0]
+    missing = Parser(str(root), normalize=False, test_every=1, mask_dir="masks")
+    assert "mask" not in Dataset(missing, split="val")[0]
+    np.testing.assert_array_equal(missing.mask_dict[1], legacy.mask_dict[1])
+    Image.new("L", (64, 64), 0).save(masks / "image.png")
+    present = Parser(str(root), normalize=False, test_every=1, mask_dir="masks")
+    sample = Dataset(present, split="val")[0]
+    assert not sample["mask"].any()
+    Image.new("L", (64, 64), 255).save(masks / "image.png")
+    np.testing.assert_array_equal(Dataset(present, split="val")[0]["mask"].numpy(), legacy.mask_dict[1])
+
+
 @pytest.mark.parametrize("model", [0, 1, 2, 4])
 def test_complete_parser_perspective_control(tmp_path, model):
     width, height = 13, 9

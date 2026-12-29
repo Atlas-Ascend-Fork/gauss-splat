@@ -32,6 +32,8 @@ __aicore__ inline void stage2_compute_d_color_vf(__ubuf__ float* render_color_ub
         for (uint16_t i = (uint16_t)0; i < (uint16_t)Align16B(cal_pixel); i += (uint16_t)64) {
             MicroAPI::LoadAlign<float, MicroAPI::LoadDist::DIST_NORM>(denom_reg, render_color_ub + render_channel_num * cal_pixel + i);
             MicroAPI::Adds(denom_reg, denom_reg, weight_background, _tmp_maskreg_0);
+            //use eps(0.0001f) to avoid denom_reg too small to cause the div abnormal.
+            MicroAPI::Maxs(denom_reg, denom_reg, 0.0001f, _tmp_maskreg_0);
             MicroAPI::Mul(denom_square_reg, denom_reg, denom_reg, _tmp_maskreg_0);
             MicroAPI::LoadAlign<float, MicroAPI::LoadDist::DIST_NORM>(v_weight_reg, v_weight_ub + i);
             MicroAPI::LoadAlign<float, MicroAPI::LoadDist::DIST_NORM>(color_regs[0], render_color_ub + i);

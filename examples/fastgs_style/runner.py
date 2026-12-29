@@ -29,6 +29,29 @@ from gauss_splat import ConfigData
 from gauss_splat import ConfigExtra
 
 
+def _sample_vcd_error(error, centers, tile_mask):
+    """Sample a single view in pixel space, independently of center visibility."""
+    height, width = error.shape
+    x, y = centers
+    grid = torch.stack(
+        [2.0 * x / max(width - 1, 1) - 1.0, 2.0 * y / max(height - 1, 1) - 1.0], -1
+    ).view(1, -1, 1, 2)
+    sample = F.grid_sample(
+        error.view(1, 1, height, width), grid, align_corners=True,
+        mode="bilinear", padding_mode="zeros",
+    ).view(-1)
+
+    if tile_mask is None:
+        return sample, None
+    # A perfectly matched center still counts. Neighboring errors cannot mark a skipped center visible.
+    col = (x + 0.5).floor().long()
+    row = (y + 0.5).floor().long()
+    inside = (col >= 0) & (col < width) & (row >= 0) & (row < height)
+    index = row.clamp(0, height - 1) * width + col.clamp(0, width - 1)
+    kept = tile_mask.reshape(-1).index_select(0, index) & inside
+    return sample, kept
+
+
 class FastGSRunner(Runner):
     def __init__(self, local_rank: int, world_rank, world_size: int, cfg):
         super().__init__(local_rank, world_rank, world_size, cfg)
@@ -238,19 +261,12 @@ class FastGSRunner(Runner):
                         # per-Gaussian projection filter, 1.0 = in frustum
                         vis = (info["proj_filter"][0, 0] > 0).to(torch.float32)
                         img_h, img_w = pixels.shape[1:3]
-                        # Gaussian pixel coords -> grid_sample's [-1, 1] space
-                        gnx = 2.0 * m2[0, :nvis] / max(img_w - 1, 1) - 1.0
-                        gny = 2.0 * m2[1, :nvis] / max(img_h - 1, 1) - 1.0
-                        grid = torch.stack([gnx, gny], -1).view(1, nvis, 1, 2)
-                        # bilinear-sample the normalized error at each Gaussian center
-                        samp = F.grid_sample(err.view(1, 1, img_h, img_w), grid, align_corners=True,
-                                             mode="bilinear", padding_mode="zeros").view(nvis)
+                        samp, kept = _sample_vcd_error(
+                            err.view(img_h, img_w), m2[:2, :nvis], _tsm_v
+                        )
                         vis_c = vis[gaussian_ids]
-                        if _tsm_v is not None:
-                            # a Gaussian whose center lands in a skipped tile has
-                            # samp == 0; drop it so only actually-rendered
-                            # Gaussians contribute to the statistics
-                            vis_c = vis_c * (samp > 0).to(torch.float32)
+                        if kept is not None:
+                            vis_c = vis_c * kept
                         # accumulate per view (all weighted by vis_c): sampled
                         # error, rendered-step count, high-error-step count
                         self._vcd_sum.index_add_(0, gaussian_ids, samp * vis_c)

@@ -75,7 +75,7 @@ def _register_sh_hook(param: Tensor, is_channel_first: bool):
 
 def _refresh_color_hooks(params, is_channel_first: bool):
     """Re-attach hooks lost when duplicate/split/remove replaces Parameters."""
-    if "sh" in params:
+    if "sh" in params and params["sh"].requires_grad:
         _register_sh_hook(params["sh"], is_channel_first)
 
 

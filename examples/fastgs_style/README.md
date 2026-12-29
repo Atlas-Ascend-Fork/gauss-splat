@@ -130,6 +130,9 @@ python train.py --fastgs --help
 - **tile 采样**：随 `ConfigExtra` 显式下发；采样与 loss 补偿（GT 填充 + ÷ 实际比例）
   是绑定整体，只在 `FastGSRunner.train()` 内成对出现。直接裸调渲染 API 时需自行
   补偿，见下文「直接调用渲染 API」。
+- **稀疏深度监督**：启用 `depth_loss` 时，仅对双线性插值所需的图内像素均已渲染的
+  观测点计算平均视差误差。权重为零的邻点不影响判定。当前步没有可用观测时，
+  深度损失为零。由于按有效观测数取平均，此项不再除以图块采样比例。
 - **VCP**：后相位内每 `fastgs_vcp_every` 步删除"近透明 OR 周期内持续高误差"的高斯，
   然后重开一个 VCD 累积窗口。
 - **后相位**：`fastgs_post_start` 起生长停止，优化器按 every1/every2 门控稀疏更新，

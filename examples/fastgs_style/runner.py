@@ -310,25 +310,7 @@ class FastGSRunner(Runner):
             )
             loss = l1loss * (1.0 - cfg.ssim_lambda) + ssimloss * cfg.ssim_lambda
             if cfg.depth_loss:
-                # query depths from depth map
-                points = torch.stack(
-                    [
-                        points[:, :, 0] / (width - 1) * 2 - 1,
-                        points[:, :, 1] / (height - 1) * 2 - 1,
-                    ],
-                    dim=-1,
-                )  # normalize to [-1, 1]
-                grid = points.unsqueeze(2)  # [1, M, 1, 2]
-                depths_sample = F.grid_sample(
-                    depths.permute(0, 3, 1, 2), grid, align_corners=True
-                )  # [1, 1, M, 1]
-                depths_sample = depths_sample.squeeze(3).squeeze(1)  # [1, M]
-                # calculate loss in disparity space
-                disp = torch.where(depths_sample > 0.0,
-                    depths_sample if is_arch35() else 1.0 / depths_sample,
-                    torch.zeros_like(depths_sample))
-                disp_gt = 1.0 / depths_gt  # [1, M]
-                depthloss = F.l1_loss(disp, disp_gt) * self.scene_scale
+                depthloss = _sampled_depth_loss(depths, points, depths_gt, _tsm) * self.scene_scale
                 loss += depthloss * cfg.depth_lambda
 
             # regularizations
@@ -534,3 +516,36 @@ class FastGSRunner(Runner):
             return 2
         return 1
 
+
+def _sampled_depth_loss(depths, points, depths_gt, tile_mask):
+    """Average disparity error over points whose bilinear footprint was rendered."""
+    batch, height, width, _ = depths.shape
+    if points.shape[1] == 0:
+        return depths[:, :0].sum()
+
+    grid = torch.stack(
+        [
+            points[:, :, 0] / (width - 1) * 2 - 1,
+            points[:, :, 1] / (height - 1) * 2 - 1,
+        ],
+        dim=-1,
+    ).unsqueeze(2)  # normalize to [-1, 1]
+    grid_flat = grid.view(1, -1, 1, 2)
+    sampled = F.grid_sample(depths.permute(0, 3, 1, 2), grid, align_corners=True).view(batch, -1)
+    ones = depths.new_ones(1, 1, height, width)
+    inside = F.grid_sample(ones, grid_flat, align_corners=True).view(batch, -1)
+    valid = inside > 0
+
+    if tile_mask is not None:
+        mask = tile_mask.to(depths.dtype).reshape(1, 1, height, width)
+        rendered = F.grid_sample(mask, grid_flat, align_corners=True).view(batch, -1)
+        valid = valid & (inside - rendered <= 1e-6)
+    positive = valid & (sampled > 0)
+    if not is_arch35():
+        sampled = torch.where(positive, sampled, 1.0).reciprocal()
+    disparity = torch.where(positive, sampled, 0.0)
+    disp_gt = 1.0 / depths_gt
+    # Mask both sides with the validity flag: the residual vanishes at excluded
+    # points, so the summed L1 covers exactly the valid points that the
+    # denominator counts (mirrors the original F.l1_loss usage).
+    return F.l1_loss(disparity * valid, disp_gt * valid, reduction="sum") / valid.sum().clamp_min(1)

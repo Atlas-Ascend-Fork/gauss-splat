@@ -150,14 +150,14 @@ means2d, depths, conics, opacities, radius, covars2d, colors, cnt, proj_filter, 
 - `tile_coords` (Tensor): 分块坐标，形状 (tileNum, 2, nPixel)
 - `offsets` (Tensor): 偏移量，形状 (vectorCnt + (TileNum * 2))
 - `sorted_gs_ids` (Tensor): 排序后的高斯点ID，形状 (totalGauss)
-- `bg_color` (Tensor, optional): 背景色 RGB，形状 (3,)，float32；None 表示关闭。`calc_render` 仅支持 A5 `clip_lastids` 后端。需与输入同 device；传入 `requires_grad=True` 的张量时，反向返回 `dL/dbg = Σ T_K·v_color`；是否加入优化器由调用方决定。
+- `bg_color` (Tensor, optional): 背景色 RGB，形状 (3,)，float32；None 表示关闭。`bg_color` 仅 A5 `clip_lastids` 后端支持；`clip_gsids`（A2/A3）传入非 None 值会抛出 `ValueError`。需与输入同 device；传入 `requires_grad=True` 的张量时，反向返回 `dL/dbg = Σ T_K·v_color`；是否加入优化器由调用方决定。
 - `rast_ctx` (RastCtx, optional): 光栅化上下文，默认自动创建。A5 `clip_lastids` 下，`alpha_max/grad_abs` 不是函数返回值，而是写进 `rast_ctx` 里：
   - 先告诉它要哪几个信号：`prealloc_if_need(..., OutputConfig(alpha_max_enable=..., grad_abs_enable=...))`。要 `alpha_max` 就把 `alpha_max_enable` 传 `True`；要 `grad_abs` 就把 `grad_abs_enable` 传 `True`；不要就传 `False`。
   - 反向时只往“已经要了的”那几块内存里写；没要的保持 `None`，也不会算。
   - 写之前 `CalcRender.backward` 会先把它们清零，不用你自己清。
   - 最好两个一起开或一起关。只开一个的话，`info` 里只有开的那一个；而且后面 projection 做信号重映射时要求两个都在，只开一个就不会走重映射。
   - 如果你是绕过 `calc_render` 直接调底层 aclnn 算子，那就得自己清零，并且自己把 `support_features` 传进去。
-  - `calc_render` 仅支持 A5 `clip_lastids` 后端；其他后端会直接抛出错误。
+  - 上述 `alpha_max`/`grad_abs` 信号仅 A5 `clip_lastids` 后端支持；`clip_gsids`（A2/A3）下这两项始终为 `None`、不会写入，但 `calc_render` 本身可正常调用（不传 `bg_color` 即可）。
 
 **返回值**（三元组）: `color, depth, alpha = calc_render(...)`
 

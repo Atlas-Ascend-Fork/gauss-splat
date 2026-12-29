@@ -150,14 +150,14 @@ This function processes one camera in one batch at a time. `N` is the number of 
 - `tile_coords` (Tensor): Tile coordinates, shape (tileNum, 2, nPixel)
 - `offsets` (Tensor): Offsets, shape(vectorCnt + (TileNum * 2))
 - `sorted_gs_ids` (Tensor): Sorted Gaussian point IDs, shape (totalGauss)
-- `bg_color` (Tensor, optional): background RGB, shape (3,), float32; None disables it. `calc_render` only supports the A5 `clip_lastids` backend. Passing `bg_color` enables background blending. It must be on the same device as the inputs. If it has `requires_grad=True`, backward returns `dL/dbg = Σ T_K·v_color`; whether to optimize it is managed by the caller.
+- `bg_color` (Tensor, optional): background RGB, shape (3,), float32; None disables it. `bg_color` is only supported by the A5 `clip_lastids` backend; passing a non-None value on `clip_gsids` (A2/A3) raises `ValueError`. Passing `bg_color` enables background blending. It must be on the same device as the inputs. If it has `requires_grad=True`, backward returns `dL/dbg = Σ T_K·v_color`; whether to optimize it is managed by the caller.
 - `rast_ctx` (RastCtx, optional): rasterization context, created automatically by default. On A5 `clip_lastids`, `alpha_max`/`grad_abs` are not returned by the function; they are written into `rast_ctx`:
   - First tell it which signals you want with `prealloc_if_need(..., OutputConfig(alpha_max_enable=..., grad_abs_enable=...))`: pass `alpha_max_enable=True` for `alpha_max`, `grad_abs_enable=True` for `grad_abs`, and `False` to skip.
   - Backward writes only the buffers you asked for; skipped ones stay `None` and are not computed.
   - Before writing, `CalcRender.backward` clears the buffers for you.
   - Prefer turning both on or both off. If only one is on, `info` only has that one, and projection's signal remap needs both, so it will not run.
   - If you bypass `calc_render` and call the low-level aclnn operator directly, clear the buffers yourself and pass `support_features` yourself.
-  - `calc_render` only supports the A5 `clip_lastids` backend; other backends raise an error.
+  - The `alpha_max`/`grad_abs` signals above are only supported by the A5 `clip_lastids` backend; on `clip_gsids` (A2/A3) they stay `None` and are never written, while `calc_render` itself still works as long as `bg_color` is not passed.
 
 > On A5 `clip_lastids`, the forward pass requires `nPixel=1024` (third dim of `tile_coords`).
 

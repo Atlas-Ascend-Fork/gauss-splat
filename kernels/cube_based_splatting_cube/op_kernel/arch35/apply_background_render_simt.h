@@ -30,7 +30,7 @@ __simt_vf__ __launch_bounds__(1024) inline void apply_background_render_simt(__g
             render_alpha[flat_idx] = 0.0f;
         } else {
             denom = unnorm_render_result[input_base + input_weight_channel * cal_pixel] + weight_background;
-            if (denom == 0.0f) {
+            if (!(denom > eps)) {
                 denom = eps;
             }
             render_result[output_base] = (unnorm_render_result[input_base] + weight_background * bg_color[0]) / denom;

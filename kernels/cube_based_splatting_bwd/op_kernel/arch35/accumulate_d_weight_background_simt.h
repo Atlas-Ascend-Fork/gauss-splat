@@ -20,7 +20,7 @@ __simt_vf__ __launch_bounds__(1024) inline void accumulate_d_weight_background_s
         int unnorm_base = tile_linear * unnorm_channel_stride * cal_pixel + pixel_idx;
         int d_color_base = tile_linear * render_channel_num * cal_pixel + pixel_idx;
         float denom = render_color[unnorm_base + render_channel_num * cal_pixel] + weight_background;
-        if (denom == 0.0f) {
+        if (!(denom > eps)) {
             denom = eps;
         }
         float denom_inv = 1.0f / denom;

@@ -52,6 +52,8 @@ class CubeBasedSplatting(Function):
         if opacity is None:
             raise ValueError("Opacity must be Tensor while using FlashGS.")
 
+        # Learnable background-weight floor
+        weight_background = weight_background.clamp(min=1e-2)
         block_dim = acl.get_device_capability(0,1)[0]
         batch_size, camera_num, _, gauss_num = opacity.shape
         num_tile = tile_grid.shape[0]

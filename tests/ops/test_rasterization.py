@@ -15,7 +15,7 @@ import torch
 import torch_npu
 from torch_npu.testing.testcase import TestCase, run_tests
 
-from gauss_splat import Rasterizer, gsplat_c
+from gauss_splat import CameraData, ConfigData, ConfigExtra, GaussianData, Rasterizer, gsplat_c
 
 torch.npu.set_device('npu:0')
 torch.manual_seed(42)
@@ -450,6 +450,28 @@ class TestRasterizerMultiCamera(TestCase):
 
     def setUp(self):
         torch.manual_seed(123)
+
+    def test_tile_sampling_rotates_once_per_multi_camera_render(self):
+        splats = _gen_splats(128, 0)
+        splats["means"][2] += 3.0
+        gs = GaussianData(splats["means"], splats["quats"], splats["scales"],
+                          splats["opacities"], splats["sh"][:1], splats["sh"][1:])
+        _, ks, _ = _gen_multi_camera(64, 64)
+        camera = CameraData(64, 64, torch.eye(4, device="npu").repeat(2, 1, 1), ks)
+        config = ConfigData(sh_degree=0, channel_first=True)
+        extra = ConfigExtra(tile_sample_ratio=0.5)
+        renderer = Rasterizer()
+        covered = torch.zeros(64, 64, dtype=torch.bool)
+        for _ in range(2):
+            _, _, _, info = renderer.rasterize(gs, camera, config, config_extra=extra)
+            mask = info["tile_sample_mask"].cpu()
+            self.assertEqual(info["tile_sample_ratio_eff"], 0.5)
+            self.assertEqual(mask.sum().item(), 2048)
+            self.assertEqual(len(info["view_infos"]), 2)
+            for view in info["view_infos"]:
+                self.assertTrue(torch.equal(mask, view["tile_sample_mask"].cpu()))
+            covered |= mask
+        self.assertTrue(covered.all().item())
 
     def test_multi_camera_output_shape(self):
         n_cams = 2

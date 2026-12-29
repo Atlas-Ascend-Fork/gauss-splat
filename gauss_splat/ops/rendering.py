@@ -218,7 +218,13 @@ class Rasterizer:
             self.pix_coord = torch.stack(torch.meshgrid(torch.arange(self.padded_width),
                 torch.arange(self.padded_height), indexing='xy'), dim=-1).to(device)
             self._geometry_key = geometry_key
-        return self._rasterization(gs, camera, config, config_extra=config_extra)
+        colors, depths, alphas, info = self._rasterization(
+            gs, camera, config, config_extra=config_extra
+        )
+        # All cameras in this call share the pixel mask returned in the top-level metadata.
+        if "tile_sample_mask" in info:
+            self._sample_off = (self._sample_off + 1) % (self.tilenum_height * self.tilenum_width)
+        return colors, depths, alphas, info
 
     def rasterization(
         self,
@@ -532,7 +538,6 @@ class Rasterizer:
         _keep = torch.zeros(_n_tiles, dtype=torch.bool, device=tile_sums_3d.device)
         _keep[(_sel + self._sample_off) % _n_tiles] = True
         _ratio_eff = _n / _n_tiles
-        self._sample_off = (self._sample_off + 1) % _n_tiles
         tile_sums_3d = tile_sums_3d * _keep.to(tile_sums_3d.dtype)
         _sample_mask_2d = _keep.view(self.tilenum_height, self.tilenum_width)
         return tile_sums_3d, _sample_mask_2d, _ratio_eff

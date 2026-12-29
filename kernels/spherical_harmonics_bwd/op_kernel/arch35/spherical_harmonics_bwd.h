@@ -15,6 +15,7 @@
 
 namespace SphericalHarmonicsBwdNs {
 using namespace AscendC;
+constexpr float SH_NORM_EPS = 1e-12f;
 
 /*
  * Emit one SH coefficient gradient and accumulate its direction gradient.
@@ -92,14 +93,15 @@ __simd_vf__ inline void InitDirectionVF(
         Reg::Add(t0, x2, y2, mask);
         Reg::Add(t0, t0, z2, mask);
         Reg::Sqrt(t0, t0, mask);
-        Reg::Maxs(t0, t0, 1e-12f, mask);
+        // Preserve the unclamped norm for the derivative at the floor.
+        Reg::StoreAlign(vDirsAccum + 3 * rowStride + pos, t0, mask);
+        Reg::Maxs(t0, t0, SH_NORM_EPS, mask);
         Reg::Div(x, x, t0, mask);
         Reg::Div(y, y, t0, mask);
         Reg::Div(z, z, t0, mask);
         Reg::StoreAlign(dirs + pos, x, mask);
         Reg::StoreAlign(dirs + rowStride + pos, y, mask);
         Reg::StoreAlign(dirs + 2 * rowStride + pos, z, mask);
-        Reg::StoreAlign(vDirsAccum + 3 * rowStride + pos, t0, mask);
         Reg::Duplicate(vX, 0.0f, mask);
         Reg::Duplicate(vY, 0.0f, mask);
         Reg::Duplicate(vZ, 0.0f, mask);
@@ -678,6 +680,19 @@ __aicore__ inline void DispatchShChannel(
         }
     }
 
+__simd_callee__ inline void ApplyDirectionNormFloor(
+    Reg::RegTensor<float> &norm, Reg::RegTensor<float> &dot, Reg::MaskReg &mask)
+{
+    // Below eps the denominator is constant, so there is no radial
+    // projection. Equality follows the normal clamp_min derivative.
+    Reg::RegTensor<float> temp;
+    Reg::MaskReg belowFloor;
+    Reg::CompareScalar<float, CMPMODE::LT>(belowFloor, norm, SH_NORM_EPS, mask);
+    Reg::Duplicate(temp, 0.0f, mask);
+    Reg::Select<float>(dot, temp, dot, belowFloor);
+    Reg::Maxs(norm, norm, SH_NORM_EPS, mask);
+}
+
 __simd_vf__ inline void ProjectDirectionVF(__ubuf__ float* dirs,
                                             __ubuf__ float* vDirsAccum,
                                             __ubuf__ float* vDirs,
@@ -719,6 +734,8 @@ __simd_vf__ inline void ProjectDirectionVF(__ubuf__ float* dirs,
             Reg::Add(dot, dot, temp, mask);
             Reg::Mul(temp, vZ, z, mask);
             Reg::Add(dot, dot, temp, mask);
+
+            ApplyDirectionNormFloor(norm, dot, mask);
 
             Reg::Mul(temp, x, dot, mask);
             Reg::Sub(out, vX, temp, mask);

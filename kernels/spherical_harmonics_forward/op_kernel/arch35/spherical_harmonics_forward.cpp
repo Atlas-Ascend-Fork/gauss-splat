@@ -14,6 +14,7 @@
 using namespace AscendC;
 using namespace std;
 
+constexpr float SH_NORM_EPS = 1e-12f;
 constexpr uint32_t DEGREE0_PIPELINE_DUB_DEPTH = 2;
 constexpr uint32_t DEGREE0_SUB_ALIGN = 8;
 
@@ -445,6 +446,7 @@ public:
         Add(ComputingTensor, ComputingTensor, ComputingTensor[taskNumPerCurLoop], taskNumPerCurLoop);
         Add(ComputingTensor, ComputingTensor, ComputingTensor[taskNumPerCurLoop * L2_SH_OFFSET_2], taskNumPerCurLoop);
         Sqrt(ComputingTensor, ComputingTensor, taskNumPerCurLoop);
+        Maxs(ComputingTensor, ComputingTensor, SH_NORM_EPS, taskNumPerCurLoop);
 
         Div(DirsTensor, DirsTensor, ComputingTensor, taskNumPerCurLoop);
         Div(DirsTensor[taskNumPerCurLoop], DirsTensor[taskNumPerCurLoop], ComputingTensor, taskNumPerCurLoop);
@@ -690,6 +692,7 @@ public:
                 Reg::Mul(tc, vz, vz, mask);
                 Reg::Add(tb, tb, tc, mask);
                 Reg::Sqrt(nrm, tb, mask);
+                Reg::Maxs(nrm, nrm, SH_NORM_EPS, mask);
                 Reg::Div(vx, vx, nrm, mask);
                 Reg::Div(vy, vy, nrm, mask);
                 Reg::Div(vz, vz, nrm, mask);

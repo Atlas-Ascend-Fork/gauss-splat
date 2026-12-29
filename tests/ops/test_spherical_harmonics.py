@@ -35,7 +35,7 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch_npu.testing.testcase import TestCase, run_tests
 
-from gauss_splat import spherical_harmonics
+from gauss_splat import gsplat_c, spherical_harmonics
 
 torch.npu.set_device('npu:0')
 torch.set_printoptions(sci_mode=False)
@@ -152,6 +152,37 @@ def _spherical_harmonics(
     bases = torch.zeros_like(coeffs[..., 0])
     bases[..., :num_bases] = _eval_sh_bases_fast(num_bases, dirs)
     return (bases[..., None] * coeffs).sum(dim=-2)
+
+
+@unittest.skipUnless(getattr(gsplat_c, "use_arch35", False), "requires arch35 kernels")
+class TestDirectionFloor(TestCase):
+    """Check the arch35 direction normalization contract."""
+
+    def test_normalization_floor(self) -> None:
+        """Compare colors and both gradients at and around the norm floor."""
+        # Below eps the denominator is constant. At eps the norm contributes
+        # to the derivative, as in torch.nn.functional.normalize.
+        dirs = torch.zeros(1, 3, 5, dtype=torch.float32)
+        dirs[0, 0] = torch.tensor([0., 5e-13, -5e-13, 1e-12, 2e-12])
+        dirs.requires_grad_()
+        coeffs = torch.zeros(1, 4, 3, 5, dtype=torch.float32)
+        coeffs[:, 3] = 1.
+        coeffs.requires_grad_()
+        expected = _spherical_harmonics(
+            1, dirs.transpose(1, 2), coeffs.permute(0, 3, 1, 2),
+        )
+        expected = expected.transpose(1, 2)
+        ref_dirs, ref_coeffs = torch.autograd.grad(expected.sum(), (dirs, coeffs))
+
+        x = dirs.detach().npu().requires_grad_()
+        c = coeffs.detach().npu().requires_grad_()
+        actual = spherical_harmonics(1, x, c)
+        grad_dirs, grad_coeffs = torch.autograd.grad(
+            actual, (x, c), torch.ones_like(actual),
+        )
+        torch.testing.assert_close(actual.cpu(), expected.detach())
+        torch.testing.assert_close(grad_dirs.cpu(), ref_dirs, rtol=2e-5, atol=1e-5)
+        torch.testing.assert_close(grad_coeffs.cpu(), ref_coeffs, rtol=2e-5, atol=1e-5)
 
 
 class TestSphericalHarmonicsForward(TestCase):

@@ -32,7 +32,8 @@ class SphericalHarmonicsForward(Function):
 
     @staticmethod
     def backward(ctx, *args):
-        v_colors = args[0]
+        # Reductions such as sum can supply a zero-stride expanded gradient.
+        v_colors = args[0].contiguous()
         dirs, coeffs = ctx.saved_tensors
         degree = ctx.degree
         v_dirs, v_coeffs = spherical_harmonics_bwd(

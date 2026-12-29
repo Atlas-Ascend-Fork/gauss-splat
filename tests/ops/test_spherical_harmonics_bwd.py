@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from torch_npu.testing.testcase import TestCase, run_tests
 from torch import Tensor
  
+from gauss_splat import spherical_harmonics
 from gauss_splat.gsplat_c import spherical_harmonics_bwd
 torch.npu.set_device('npu:0')
 torch.set_printoptions(sci_mode=False)
@@ -262,6 +263,20 @@ def _spherical_harmonics_bwd(
     return v_dirs, v_coeffs
  
  
+class TestSphericalHarmonicsAutograd(TestCase):
+    def test_sum_backward_matches_dense_gradient(self):
+        for degree in range(5):
+            with self.subTest(degree=degree):
+                dirs = torch.rand(1, 3, 257, device="npu", requires_grad=True)
+                coeffs = torch.rand(1, (degree + 1) ** 2, 3, 257, device="npu", requires_grad=True)
+                colors = spherical_harmonics(degree, dirs, coeffs)
+                inputs = (dirs, coeffs)
+                expected = torch.autograd.grad(colors, inputs, torch.ones_like(colors), retain_graph=True)
+                actual = torch.autograd.grad(colors.sum(), inputs)
+                for got, ref in zip(actual, expected):
+                    torch.testing.assert_close(got, ref)
+
+
 class TestSphericalHarmonicsForward(TestCase):
     def setUp(self):
         self.test_cases = [

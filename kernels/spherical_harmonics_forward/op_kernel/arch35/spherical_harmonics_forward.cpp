@@ -154,6 +154,17 @@ public:
                                 batchSize * coeffNum * channelNum * gaussianNum);
         outputGM.SetGlobalBuffer((__gm__ DTYPE_OUTPUT *)output, outputSize);
 
+        // Large coefficient tensors are streamed exactly once per call; bypassing
+        // L2 avoids evicting the dirs/output (and downstream) working set. Smaller
+        // tensors keep the default cache policy (they can stay resident across
+        // invocations). The 132 MiB threshold matches the streaming crossover
+        // measured on Ascend 950PR.
+        constexpr uint64_t CACHE_LIMIT_BYTES = 132ull * 1024ull * 1024ull;
+        if (static_cast<uint64_t>(batchSize) * coeffNum * channelNum * gaussianNum * FLOAT_SIZE >
+            CACHE_LIMIT_BYTES) {
+            coeffsGM.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        }
+
         if (degreeNum == L0_SH_COEFFS_NUM) {
             // degree-0 double-buffered fast path: only coeffs + output UB buffers,
             // each split into DEGREE0_PIPELINE_DUB_DEPTH ping-pong sub-tile slots.
@@ -399,19 +410,19 @@ public:
             };
             DataCopyPad(dirsLocal, dirsGM[dirsBatchOffset + base], dirsParams,
                         DataCopyPadExtParams<float>{false, 0, 0, 0});
+            // One cross-row descriptor covers all K*C coefficient rows: GM
+            // [B, K, C, N] is linearised as K*C rows of N floats, so every row
+            // advances by N while the destination UB rows are packed (len is a
+            // multiple of 8, so len*4 is 32B aligned and adds no padding gap).
             DataCopyExtParams coeffParams{
-                static_cast<uint16_t>(channelNum),
+                static_cast<uint16_t>(degreeNum * channelNum),
                 static_cast<uint32_t>(len * FLOAT_SIZE),
                 static_cast<uint32_t>(channelGap * FLOAT_SIZE),
                 0,
                 0
             };
-            for (uint32_t k = 0; k < degreeNum; k++) {
-                uint64_t srcBase = coeffBatchOffset + \
-                                   static_cast<uint64_t>(gaussianNum) * k * channelNum + base;
-                DataCopyPad(coeffsLocal[k * channelNum * len], coeffsGM[srcBase], coeffParams,
-                            DataCopyPadExtParams<float>{false, 0, 0, 0});
-            }
+            DataCopyPad(coeffsLocal, coeffsGM[coeffBatchOffset + base], coeffParams,
+                        DataCopyPadExtParams<float>{false, 0, 0, 0});
         } else {
             // Partial tail tile: per-row copies keep the aligned UB layout (32B aligned
             // row starts) while only the real copyLen elements are read from GM.
@@ -703,13 +714,13 @@ public:
                     Reg::Muls(acc, cur, L0_M0_SH_PARAM, mask);
                     Reg::Muls(cur, vy, L1_M0_SH_PARAM, mask);
                     Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + channelNum * len);
-                    Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                    Reg::MulAddDst(acc, prod, cur, mask);
                     Reg::Muls(cur, vz, (-1.0f) * L1_M0_SH_PARAM, mask);
                     Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 2u * channelNum * len);
-                    Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                    Reg::MulAddDst(acc, prod, cur, mask);
                     Reg::Muls(cur, vx, L1_M0_SH_PARAM, mask);
                     Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 3u * channelNum * len);
-                    Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                    Reg::MulAddDst(acc, prod, cur, mask);
                     if constexpr (DEG >= 2) {
                         Reg::Mul(z2, vz, vz, mask);
                         Reg::Mul(tb, vx, vx, mask);
@@ -722,18 +733,18 @@ public:
                         Reg::Muls(fB, vz, L2_M1_SH_PARAM, mask);
                         Reg::Muls(cur, fS1, L2_M2_SH_PARAM, mask);
                         Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 4u * channelNum * len);
-                        Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                        Reg::MulAddDst(acc, prod, cur, mask);
                         Reg::Mul(cur, fB, vy, mask);
                         Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 5u * channelNum * len);
-                        Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                        Reg::MulAddDst(acc, prod, cur, mask);
                         Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 6u * channelNum * len);
-                        Reg::Mul(prod, prod, b6, mask); Reg::Add(acc, acc, prod, mask);
+                        Reg::MulAddDst(acc, prod, b6, mask);
                         Reg::Mul(cur, fB, vx, mask);
                         Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 7u * channelNum * len);
-                        Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                        Reg::MulAddDst(acc, prod, cur, mask);
                         Reg::Muls(cur, fC1, L2_M2_SH_PARAM, mask);
                         Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 8u * channelNum * len);
-                        Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                        Reg::MulAddDst(acc, prod, cur, mask);
                         if constexpr (DEG >= 3) {
                             Reg::Muls(fB, vz, L3_M2_SH_PARAM, mask);
                             Reg::Mul(tb, vx, fC1, mask);
@@ -748,68 +759,68 @@ public:
                             Reg::Adds(fC, fC, L3_M1_SH_PARAM_2, mask);
                             Reg::Muls(cur, fS2, L3_M3_SH_PARAM, mask);
                             Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 9u * channelNum * len);
-                            Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                            Reg::MulAddDst(acc, prod, cur, mask);
                             Reg::Mul(cur, fB, fS1, mask);
                             Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 10u * channelNum * len);
-                            Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                            Reg::MulAddDst(acc, prod, cur, mask);
                             Reg::Mul(cur, fC, vy, mask);
                             Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 11u * channelNum * len);
-                            Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                            Reg::MulAddDst(acc, prod, cur, mask);
                             Reg::Mul(cur, vz, t2, mask);
                             Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 12u * channelNum * len);
-                            Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                            Reg::MulAddDst(acc, prod, cur, mask);
                             Reg::Mul(cur, fC, vx, mask);
                             Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 13u * channelNum * len);
-                            Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                            Reg::MulAddDst(acc, prod, cur, mask);
                             Reg::Mul(cur, fB, fC1, mask);
                             Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 14u * channelNum * len);
-                            Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                            Reg::MulAddDst(acc, prod, cur, mask);
                             Reg::Muls(cur, fC2, L3_M3_SH_PARAM, mask);
                             Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 15u * channelNum * len);
-                            Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                            Reg::MulAddDst(acc, prod, cur, mask);
                             if constexpr (DEG >= 4) {
                                 Reg::Muls(fB, vz, L4_M3_SH_PARAM, mask);
                                 Reg::Mul(cur, fB, fS2, mask);
                                 Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 17u * channelNum * len);
-                                Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                                Reg::MulAddDst(acc, prod, cur, mask);
                                 Reg::Mul(cur, fB, fC2, mask);
                                 Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 23u * channelNum * len);
-                                Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                                Reg::MulAddDst(acc, prod, cur, mask);
                                 Reg::Muls(fC, z2, L4_M2_SH_PARAM_1, mask);
                                 Reg::Adds(fC, fC, L4_M2_SH_PARAM_2, mask);
                                 Reg::Mul(cur, fC, fS1, mask);
                                 Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 18u * channelNum * len);
-                                Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                                Reg::MulAddDst(acc, prod, cur, mask);
                                 Reg::Mul(cur, fC, fC1, mask);
                                 Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 22u * channelNum * len);
-                                Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                                Reg::MulAddDst(acc, prod, cur, mask);
                                 Reg::Muls(fD, z2, L4_M1_SH_PARAM_1, mask);
                                 Reg::Adds(fD, fD, L4_M1_SH_PARAM_2, mask);
                                 Reg::Mul(fD, fD, vz, mask);
                                 Reg::Mul(cur, fD, vy, mask);
                                 Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 19u * channelNum * len);
-                                Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                                Reg::MulAddDst(acc, prod, cur, mask);
                                 Reg::Mul(cur, fD, vx, mask);
                                 Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 21u * channelNum * len);
-                                Reg::Mul(prod, prod, cur, mask); Reg::Add(acc, acc, prod, mask);
+                                Reg::MulAddDst(acc, prod, cur, mask);
                                 Reg::Mul(fD, t2, z2, mask);
                                 Reg::Muls(fD, fD, L4_M0_SH_PARAM_1, mask);
                                 Reg::Muls(fC, b6, L4_M0_SH_PARAM_2, mask);
                                 Reg::Add(fD, fD, fC, mask);
                                 Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 20u * channelNum * len);
-                                Reg::Mul(prod, prod, fD, mask); Reg::Add(acc, acc, prod, mask);
+                                Reg::MulAddDst(acc, prod, fD, mask);
                                 Reg::Mul(tb, vx, fC2, mask);
                                 Reg::Mul(tc, vy, fS2, mask);
                                 Reg::Sub(fD, tb, tc, mask);
                                 Reg::Muls(fD, fD, L4_M4_SH_PARAM, mask);
                                 Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 24u * channelNum * len);
-                                Reg::Mul(prod, prod, fD, mask); Reg::Add(acc, acc, prod, mask);
+                                Reg::MulAddDst(acc, prod, fD, mask);
                                 Reg::Mul(tb, vx, fS2, mask);
                                 Reg::Mul(tc, vy, fC2, mask);
                                 Reg::Add(fD, tb, tc, mask);
                                 Reg::Muls(fD, fD, L4_M4_SH_PARAM, mask);
                                 Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(prod, cb + 16u * channelNum * len);
-                                Reg::Mul(prod, prod, fD, mask); Reg::Add(acc, acc, prod, mask);
+                                Reg::MulAddDst(acc, prod, fD, mask);
                             }
                         }
                     }

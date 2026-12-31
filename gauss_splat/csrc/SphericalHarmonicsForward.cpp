@@ -48,7 +48,10 @@ at::Tensor spherical_harmonics_forward(at::Tensor& dirs, at::Tensor& coeffs, int
     TORCH_CHECK(coeffs.sizes()[0] == batchSize, "dirs and coeffs batch size mismatch.");
     TORCH_CHECK(coeffs.sizes()[3] == gaussianNum, "dirs and coeffs gaussian count mismatch.");
 
-    at::Tensor output = at::zeros({batchSize, SH_TAIL_DIM, gaussianNum},
+    // The kernel writes every output element (all channels and all N tasks,
+    // including the tail tile), so an empty allocation avoids a redundant
+    // device-side memset kernel before every launch.
+    at::Tensor output = at::empty({batchSize, SH_TAIL_DIM, gaussianNum},
                                   dirs.options().dtype(at::kFloat));
     EXEC_NPU_CMD(aclnnSphericalHarmonicsForward, dirs, coeffs, degrees_to_use, output);
 

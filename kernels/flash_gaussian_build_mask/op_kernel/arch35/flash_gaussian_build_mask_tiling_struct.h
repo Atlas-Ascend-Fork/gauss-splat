@@ -69,40 +69,39 @@
 //      每行 bucket 存 12 路属性（means2d×2、opacity(w2)、conics×3、depths、rect×4、gaussIndex），
 //      其中 laneStride = Ceil8(gaussNum) + blockDim * 8。
 //   2. 每核行计数表 coreRowCount：[blockDim, Ceil8(totalBucketRows)]
-//      记录每个核在每个 (view, tileRow) bucket 中命中的 8 对齐高斯数。
+//      记录每个核在每个 (view, tileRow) bucket 中命中的高斯数（精确值；8 对齐在核边界进行）。
 //   3. bucket 写偏移与总长表 bucketOffset：[totalBucketRows, Ceil8(blockDim + 1)]
-//      每行前 blockDim 项为各核的 bucket 内写起点 W，下标 blockDim 处存 bucket 总长 L。
+//      每行前 blockDim 项为各核的 bucket 内写起点 W（按 Ceil8 累加），下标 blockDim 处存 bucket 总长 L。
 // ---------------------------------------------------------------------------
 constexpr uint32_t GATHER_NUM_SLOTS = 12;
 constexpr uint32_t BUCKET_ALIGN_ELEMS = 8;
-
 // ---------------------------------------------------------------------------
 // UB 预算常量（Host ComputeGaussNumPerLoop 与 Kernel InitBuffer 共享单一真源）
-//   - 按批缩放的 fp32 lane（共 24 路 = 96 B/高斯）：
-//       Input(11) + Mask(1) + Compute(11) + GatherIndex(1)
-//   - O(1) 固定容量 buffer（与 view 数 B*C 和 tile 行数 Rq 无关，共 3584 B）：
+//   - 按批缩放的 fp32 lane（共 29 路 = 116 B/高斯）：
+//       Input(11) + Mask(1) + Compute(11) + GatherIndex(1) + Dst2(5)
+//   - O(1) 固定容量 buffer：
 //       1) TILE_SUM_BUF_ELEMS (512 × 4B = 2048 B)：
 //          Phase B 输出 tile_sum 的 UB 攒批写回 buffer 容量（int32 元素数）。核每处理完一个
 //          tile 先将命中高斯数暂存至 TileSumTensor，攒满 512 个连续任务或到本核任务段末
 //          再一次性批量写回 GM，合并小粒度写请求且 buffer 大小不随总任务数增长。
 //       2) COUNT_ACC_ROW_CAP (384 × 4B = 1536 B)：
-//          Phase A1/A3 单 view tile 行滑动窗口 buffer CountAcc 的最大行数（float 元素数）。
-//          Phase A1 用于累加当前行窗内各 tile 行命中的 8 对齐高斯数，Phase A3 用于维护
-//          当前行窗内各 tile 行 bucket 的写入偏移 cursor；当 Rq > 384 时按 384 行分窗滑动处理，
-//          使 UB 占用不随 B*C 或 Rq 增长（常规 tile_size=16 下单窗即可覆盖约 6128 像素高图像）。
+//          Phase A1/A3 单 view tile 行滑动窗口 buffer 容量（float 元素数）；CountAcc 分配两窗
+//          （计数/游标窗 + 行总长 L 窗，共 2 × 384 × 4B = 3072 B）。当 Rq > 384 时按 384 行
+//          分窗滑动处理，使 UB 占用不随 B*C 或 Rq 增长（常规 tile_size=16 下单窗即可覆盖
+//          约 6128 像素高图像）。
 //   - Host 侧动态下限：AlignUp(aivCoreNum * 8, 64)，保证 PhaseA2 中读区
-//       ComputingTensor[0..blockDim*8) 与写区
-//       ComputingTensor[gaussNumPerLoop..gaussNumPerLoop+bucketOffsetRowStride)
+//       Dst2Tensor[0..blockDim*8) 与写区
+//       Dst2Tensor[gaussNumPerLoop..gaussNumPerLoop+bucketOffsetRowStride)
 //       互不重叠且不越界。
 // ---------------------------------------------------------------------------
 constexpr uint32_t INPUT_BUFFER_NUM = 11;   // 输入属性与 bbox lane 数（7 路属性 + 4 路 bbox）
 constexpr uint32_t COMPUTE_BUFFER_NUM = 11; // 压缩输出与中间计算/表搬运复用 lane 数
-constexpr uint32_t INPUT_GROUP_NUM = 2;     // 优化点4(issue#100): Phase B bucket 输入双缓冲组数
+constexpr uint32_t DST2_BUFFER_NUM = 5; // A3 第二压缩目标（5 路）/ Phase B 行段缓冲（tx、前缀、gidx 两级压缩）
 constexpr uint32_t UB_GAUSS_LANE_NUM =
-    INPUT_BUFFER_NUM * INPUT_GROUP_NUM + 1 + COMPUTE_BUFFER_NUM + INPUT_GROUP_NUM; // 36 路按批缩放 lane
+    INPUT_BUFFER_NUM + 1 + COMPUTE_BUFFER_NUM + 1 + DST2_BUFFER_NUM; // 29 路按批缩放 lane
 constexpr uint32_t TILE_SUM_BUF_ELEMS = 512; // Phase B tile_sum 攒批写回 buffer 容量（512 个 int32 = 2048 B）
 constexpr uint32_t COUNT_ACC_ROW_CAP = 384; // Phase A1/A3 tile 行滑动窗口 buffer 容量（单窗最多 384 行 = 1536 B）
-constexpr uint32_t FIXED_UB_BYTES = TILE_SUM_BUF_ELEMS * sizeof(int32_t) + COUNT_ACC_ROW_CAP * sizeof(float);
+constexpr uint32_t FIXED_UB_BYTES = TILE_SUM_BUF_ELEMS * sizeof(int32_t) + 2 * COUNT_ACC_ROW_CAP * sizeof(float);
 
 // ---------------------------------------------------------------------------
 // FlashGaussianBuildMaskTilingData — normal main template (tilingKey=0)
@@ -119,10 +118,9 @@ constexpr uint32_t FIXED_UB_BYTES = TILE_SUM_BUF_ELEMS * sizeof(int32_t) + COUNT
 //   numScore         — short-core count = blockDim − (taskTotal % blockDim)
 //   numLcore         — long-core count = taskTotal % blockDim (remainder
 //                      cores take the long-core size)
-//   blockDim         — actual participating core count =
-//                      min(aivCoreNum, max(taskTotal, views·ceil(N/GPL), views·Rq)),
-//                      so Phase A stays parallel even when taskTotal < aivCoreNum
-//                      (short cores take taskNumPerScore = 0 in Phase B)
+//   blockDim         — actual participating core count = min(aivCoreNum, taskTotal),
+//                      shrinks to taskTotal when taskTotal < aivCoreNum
+//                      (small-N parallelism is recovered by row-group split in Phase A)
 //   batchSize        — B (means2d.shape[0])
 //   cameraNum        — C (means2d.shape[1])
 //   numTile          — tile total (tile_grid.shape[0]); task-decode divisor:
@@ -146,14 +144,15 @@ struct FlashGaussianBuildMaskTilingData {
     uint32_t taskNumPerLcore; // 长核 Phase B 任务数 = taskNumPerScore + 1
     uint32_t numScore;        // 短核数（核数）= blockDim − (taskTotal % blockDim)
     uint32_t numLcore;        // 长核数（核数）= taskTotal % blockDim（余数核取长核）
-    uint32_t blockDim;        // 实际参与核数（综合 Phase A/B 最大并行度，≤ aivCoreNum）
+    uint32_t blockDim;        // 实际参与核数 = min(aivCoreNum, taskTotal)，≤ aivCoreNum
     // ─── scale parameters (GM layout & task decode; element counts) ───
     uint32_t batchSize; // B（means2d.shape[0]）
     uint32_t cameraNum; // C（means2d.shape[1]）
     uint32_t numTile; // tile 总数（tile_grid.shape[0]）；任务解码除数：bcIdx = task / numTile、tIdx = task % numTile
     uint32_t gaussNum; // N：高斯轴长度（跨输入末维一致；gather_mask 行长 = gaussNum）
     // ─── UB batching & bucket layout (element / row counts) ───
-    uint32_t gaussNumPerLoop; // 单核单批处理的高斯数（元素数）= AlignDown((ubBudget - FIXED_UB_BYTES) / 96, 64)
+    uint32_t gaussNumPerLoop; // 单核单批处理的高斯数（元素数）= AlignUp((ubBudget - FIXED_UB_BYTES) /
+                              // (UB_GAUSS_LANE_NUM * 4), 64)
     uint32_t bucketRows; // 单 view tile 行 bucket 数 Rq = floor((H + ts - 1) / ts) + 1（host 与 kernel 共享）
     // ─── attributes (fp32 pass-through, pixel domain) ───
     float imageWidth;  // W（像素，Float 属性）

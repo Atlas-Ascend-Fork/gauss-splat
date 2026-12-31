@@ -34,7 +34,7 @@
 //              tilingKey = GET_TPL_TILING_KEY(0) = 0, fill
 //              FlashGaussianBuildMaskTilingData (flat (b,c)×tile task-space
 //              long/short core split + UB gaussian batching)
-//       ⑤ SetBlockDim + SetTilingKey, workspace ws[0] = system + user bucket workspace
+//       ⑤ SetBlockDim + SetTilingKey, workspace ws[0] = system workspace only
 //
 //   Registration: OpDef-class form (HostTiling.md §8) — the tiling entry is
 //   hooked via AICore().SetTiling(optiling::TilingForFlashGaussianBuildMask)
@@ -73,7 +73,7 @@ namespace {
 // ---------------------------------------------------------------------------
 
 // HostTiling.md §4 (UB batching, normal branch):
-constexpr float UB_RATIO = 0.85F;    // UB budget ratio (reserves 15% for TPipe/pipeline metadata)
+constexpr float UB_RATIO = 0.85F;    // UB budget ratio: absorbs the 5 uint8 compare lanes
 constexpr int32_t FLOAT_SIZE = 4;    // fp32 bytes
 constexpr uint32_t ALIGN_VALUE = 64; // 64 elements = 256B (8×32B datablock) copy alignment
 
@@ -102,7 +102,7 @@ constexpr size_t IDX_CNT = 5U;
 constexpr size_t IDX_TILE_GRID = 6U;
 
 // Rank locks: means2d/opacity/conics/covars2d/depths = 4, cnt = 2 or 3 (trailing singleton),
-// tile_grid = 2.
+// tile_grid = 2 (Interface.md §82).
 constexpr size_t INPUT_RANKS[INPUT_NUM] = {4U, 4U, 4U, 4U, 4U, 2U, 2U};
 
 // ① dtype support set — single combination (Interface.md §算子规格):
@@ -136,12 +136,12 @@ inline int64_t CeilAttr(const float a, const int64_t b)
 //             容量与核数计算单批高斯数并校验最小 UB 预算）
 //   公式：
 //     ubBudgetBytes   = floor(ubTotalSize * 0.85)
-//     gaussNumPerLoop = AlignDown((ubBudgetBytes - FIXED_UB_BYTES) / (24 * 4B), 64)
+//     gaussNumPerLoop = AlignUp((ubBudgetBytes - FIXED_UB_BYTES) / (UB_GAUSS_LANE_NUM * 4B), 64)
 //
-//   Kernel 侧 UB 分配 = 24 路按批缩放的 fp32 lane（96 B/高斯）+ 3584 B 固定 buffer，
-//   与 view 数 B*C 和 tile 行数 Rq 无关。向下对齐到 64 保证总 UB 占用绝不超出预算：
-//     - A5 248 KB (253952 B)：floor((215859 - 3584) / 96) = 2211 → 2176（TBuf = 212480 B）
-//     - A2 192 KB (196608 B)：floor((167116 - 3584) / 96) = 1703 → 1664（TBuf = 163328 B）
+//   Kernel 侧 UB 分配 = UB_GAUSS_LANE_NUM（29）路按批缩放的 fp32 lane（116 B/高斯）+ 固定 buffer，
+//   与 view 数 B*C 和 tile 行数 Rq 无关。向上对齐到 64 保持 v3 既有取值（少一批容量会直接
+//   增加 3~4% 的批次数）：
+//     - 950 248 KB (253952 B)：floor((215859 - 5120) / 116) = 1816 → 1856（TBuf ≈ 220 KB）
 //
 //   动态下限检查：要求 UB 至少容纳 AlignUp(coreNum * 8, 64) 个高斯，确保 PhaseA2 中
 //   ComputingTensor 读区 [0, blockDim*8) 与写区 [gaussNumPerLoop, gaussNumPerLoop+rowStride)
@@ -164,41 +164,36 @@ inline uint32_t ComputeGaussNumPerLoop(const uint64_t ubTotalSize, const uint32_
     }
     const uint32_t rawGaussNum = static_cast<uint32_t>((ubBudgetBytes - FIXED_UB_BYTES) /
                                                        (static_cast<uint64_t>(UB_GAUSS_LANE_NUM) * FLOAT_SIZE));
-    return (rawGaussNum / ALIGN_VALUE) * ALIGN_VALUE;
+    return ((rawGaussNum + ALIGN_VALUE - 1U) / ALIGN_VALUE) * ALIGN_VALUE;
 }
 
 // ---------------------------------------------------------------------------
-// ComputeTaskSplit — 计算实际启用核数 blockDim 以及 Phase B 的长短核 tile 划分
-//   调用阶段：Host Tiling 阶段 · 步骤 ④（normal 主模板分支：在 ComputeGaussNumPerLoop
-//             之后计算实际启用核数 blockDim 与 Phase B 长短核任务划分）
-//   - 启用核数：综合 Phase A1/A3（maxPhaseABatches）、Phase A2（totalBucketRows）与
-//     Phase B（taskTotal）的最大并行度，避免 numTile 较小但高斯数较大时 Phase A 核数不足：
-//       blockDim = min(availCores, max(taskTotal, maxPhaseABatches, totalBucketRows))
-//   - Phase B 划分：前 numLcore 个长核各处理 taskNumPerLcore 个 tile，其余短核处理
-//     taskNumPerScore 个 tile（当 blockDim > taskTotal 时短核 Phase B 任务数为 0，
-//     短核完成 Phase A 分桶后直接返回）。
+// ComputeTaskSplit — normal flat (b,c)×tile task-space multicore split
+// (HostTiling.md §5.1): view-major continuous dispatch + long/short core
+// balancing + core-count shrink.
+//
+// Kernel consumption (TilingData.md): blockIdx < numLcore is a long core with
+// segment base blockIdx×taskNumPerLcore; short-core base =
+// numLcore×taskNumPerLcore + (blockIdx−numLcore)×taskNumPerScore; task decode
+// (view-major): bcIdx = task / numTile, tIdx = task % numTile.
 // ---------------------------------------------------------------------------
 inline void ComputeTaskSplit(const uint32_t batchSize, const uint32_t cameraNum, const uint32_t numTile,
-                             const uint64_t maxPhaseABatches, const uint64_t totalBucketRows, const uint32_t availCores,
-                             FlashGaussianBuildMaskTilingData *td)
+                             const uint32_t aivCoreNum, FlashGaussianBuildMaskTilingData *td)
 {
     // uint64 intermediate against overflow (B·C·numTile stays within uint32
     // for allocatable outputs, TilingData.md field-width note).
     td->taskTotal = static_cast<uint32_t>(static_cast<uint64_t>(batchSize) * cameraNum * numTile);
-    uint64_t usefulCores = static_cast<uint64_t>(td->taskTotal);
-    if (maxPhaseABatches > usefulCores) {
-        usefulCores = maxPhaseABatches;
+    // aivCoreNum = AIV 核数)（调用侧工作区行数上界，
+    // 见 ⑤ gather 行配给）；taskTotal < aivCoreNum 时收缩。
+    uint32_t blockDim = aivCoreNum;                 // dynamic core count, never hardcoded
+    td->taskNumPerScore = td->taskTotal / blockDim; // short-core task count (floor)
+    td->taskNumPerLcore = td->taskNumPerScore + 1;  // long-core task count
+    td->numLcore = td->taskTotal % blockDim;        // long-core count (remainder cores)
+    if (td->taskNumPerScore == 0) {                 // taskTotal < core count: shrink
+        blockDim = td->numLcore;                    // all in-ring cores are long cores
     }
-    if (totalBucketRows > usefulCores) {
-        usefulCores = totalBucketRows;
-    }
-    const uint32_t blockDim =
-        (usefulCores < static_cast<uint64_t>(availCores)) ? static_cast<uint32_t>(usefulCores) : availCores;
-    td->taskNumPerScore = td->taskTotal / blockDim; // 短核 Phase B 任务数（blockDim > taskTotal 时为 0）
-    td->taskNumPerLcore = td->taskNumPerScore + 1;  // 长核 Phase B 任务数
-    td->numLcore = td->taskTotal % blockDim;        // 长核数量
-    td->numScore = blockDim - td->numLcore;         // 短核数量
-    td->blockDim = blockDim;                        // numScore + numLcore 恒等于 blockDim
+    td->numScore = blockDim - td->numLcore; // short-core count (0 after shrink)
+    td->blockDim = blockDim;                // numScore + numLcore == blockDim always
 }
 
 // ---------------------------------------------------------------------------
@@ -236,9 +231,6 @@ inline void ComputeEmptyFillSplit(const uint32_t batchSize, const uint32_t camer
 
 // ---------------------------------------------------------------------------
 // TilingForFlashGaussianBuildMask(context) — tiling entry point
-// 调用阶段：Host Tiling 阶段 · 主入口（算子下发前依次执行：① 输入 metadata 校验 →
-//   ② 平台核数/UB 查询 → ③ 属性与 shape 校验 → ④ empty tensor 路由或 normal 分批/分核/
-//   tile 行分桶 User Workspace 计算 → ⑤ 设置 BlockDim/TilingKey/Workspace）
 //
 // Registered through the OpDef (op_host/flash_gaussian_build_mask_def.cpp,
 // AICore().SetTiling(optiling::TilingForFlashGaussianBuildMask)); OP_ADD
@@ -372,6 +364,8 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
 
+    // workspace 容量检查：总元素数 ≥ 分桶区 + coreRowCount/bucketOffset 表
+    //   （公式与 csrc FlashGaussianBuildMask.cpp / kernel Init 逐位一致）
     const int64_t rows = CeilAttr(imageHeight, tileSize);
     const int64_t cols = CeilAttr(imageWidth, tileSize);
     const int64_t numTileByAttr = rows <= NUM_TILE_MAX && cols <= NUM_TILE_MAX ? rows * cols : -1;
@@ -394,7 +388,7 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
         context->SetBlockDim(tiling->blockDim);                   // fillTotal=0 → 1, never 0
         context->SetTilingKey(GET_TPL_TILING_KEY(TPL_SEL_EMPTY)); // = 1 → …_1_mix_aiv
     } else {
-        // 正常主模板：UB 分批 + 兼顾 Phase A/B 的核数划分 + tile 行分桶 workspace 计算
+        // 正常主模板：UB 分批 + tile 行分桶 + workspace 计算
         auto *tiling = context->GetTilingData<FlashGaussianBuildMaskTilingData>();
         OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
         const float tileSizeFp = static_cast<float>(tileSize);
@@ -407,12 +401,10 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
         }
         const uint64_t views = static_cast<uint64_t>(batch) * static_cast<uint64_t>(camera);
         const uint64_t totalBucketRows = views * static_cast<uint64_t>(bucketRows);
-        const uint64_t maxBatchesPerView =
-            (static_cast<uint64_t>(gauss) + static_cast<uint64_t>(gaussNumPerLoop) - 1ULL) /
-            static_cast<uint64_t>(gaussNumPerLoop);
-        const uint64_t maxPhaseABatches = views * maxBatchesPerView;
+        // v3: Phase A 采用多核共享批（批数 < 核数时按行组二次并行），不需要按 Phase A 批数/行数
+        //     争取核数，核数只按 taskTotal 收缩（见 ComputeTaskSplit）
         ComputeTaskSplit(static_cast<uint32_t>(batch), static_cast<uint32_t>(camera), static_cast<uint32_t>(numTile),
-                         maxPhaseABatches, totalBucketRows, aivCoreNum, tiling);
+                         aivCoreNum, tiling);
         tiling->batchSize = static_cast<uint32_t>(batch);
         tiling->cameraNum = static_cast<uint32_t>(camera);
         tiling->numTile = static_cast<uint32_t>(numTile);
@@ -424,7 +416,7 @@ ge::graphStatus TilingForFlashGaussianBuildMask(gert::TilingContext *context)
         tiling->tileSize = tileSizeFp;         // Int attr → fp32
         tiling->bbox_mult2 = 2.0f * bbox_mult; // pre-multiply on host; kernel reads it directly
         tiling->ubTotalSize = ubTotalSize;
-        context->SetBlockDim(tiling->blockDim);                    // phase-aware dynamic core count
+        context->SetBlockDim(tiling->blockDim);                    // shrunk dynamic core count
         context->SetTilingKey(GET_TPL_TILING_KEY(TPL_SEL_NORMAL)); // = 0 → …_0_mix_aiv
 
         // tile 行分桶 User Workspace（三段连续布局，全部按实际启用核数 tiling->blockDim 计算）：
